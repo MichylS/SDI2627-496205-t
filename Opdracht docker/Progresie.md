@@ -45,3 +45,5 @@ docker swarm join --token SWMTKN-1-45xd459zfbixu58yq9m66eg8kod2woj7ppduhfemi4swv
 sudo Docker Swarm init --advertise-addr 192.168.2.151
 
 ![alt text](image-1.png)
+
+
