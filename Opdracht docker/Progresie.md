@@ -46,4 +46,20 @@ sudo Docker Swarm init --advertise-addr 192.168.2.151
 
 ![alt text](image-1.png)
 
+Maar moet dus 3 managers hebben dus 4 docker vms per node waarin er een een manager is.
+gezeijk met keygen
 
+
+ssh-keygen -R 10.24.20.73
+ssh-keygen -R 10.24.20.74
+ssh-keygen -R 10.24.20.75
+ssh-keygen -R 10.24.20.76
+ssh-keygen -R 10.24.20.77
+ssh-keygen -R 10.24.20.78
+
+ssh-keygen -R docker-s1a
+ssh-keygen -R docker-s1b
+ssh-keygen -R docker-s2a
+ssh-keygen -R docker-s2b
+ssh-keygen -R docker-s3a
+ssh-keygen -R docker-s3b

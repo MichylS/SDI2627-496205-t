@@ -1,0 +1,32 @@
+---
+# Iedere entry is een aparte Docker Swarm met precies een manager.
+swarms:
+  - name: s1
+    manager:
+      name: docker-s1
+      ip: 10.24.20.70
+    workers:
+      - name: docker-s1a
+        ip: 10.24.20.73
+      - name: docker-s1b
+        ip: 10.24.20.74
+
+  - name: s2
+    manager:
+      name: docker-s2
+      ip: 10.24.20.71
+    workers:
+      - name: docker-s2b
+        ip: 10.24.20.76
+
+  - name: s3
+    manager:
+      name: docker-s3
+      ip: 10.24.20.72
+    workers:
+      - name: docker-s3b
+        ip: 10.24.20.78
+
+swarm_ssh_user: root
+swarm_ssh_private_key: /root/.ssh/Ansible_VM
+swarm_ssh_common_args: "-o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null"

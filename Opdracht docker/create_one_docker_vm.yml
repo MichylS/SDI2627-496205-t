@@ -1,0 +1,69 @@
+---
+- name: Controleer of de VM al bestaat
+  ansible.builtin.command:
+    cmd: "qm status {{ docker_vm.vmid }}"
+  register: vm_status
+  changed_when: false
+  failed_when: false
+
+- name: Maak de VM aan
+  ansible.builtin.command:
+    cmd: >-
+      qm create {{ docker_vm.vmid }}
+      --name {{ docker_vm.name }}
+      --memory {{ memory_mb }}
+      --cores {{ vm_cores }}
+      --scsihw virtio-scsi-pci
+      --net0 virtio,bridge={{ network_bridge }},firewall=1
+      --agent enabled=1
+  when: vm_status.rc != 0
+
+- name: Lees de huidige VM-configuratie
+  ansible.builtin.command:
+    cmd: "qm config {{ docker_vm.vmid }}"
+  register: vm_config
+  changed_when: false
+
+- name: Importeer Debian cloud-image naar VM-storage
+  ansible.builtin.command:
+    cmd: >-
+      qm importdisk {{ docker_vm.vmid }} {{ image_path }}
+      {{ vm_storage }} --format qcow2
+  when: "'scsi0:' not in vm_config.stdout"
+
+- name: Koppel de geïmporteerde Debian-disk
+  ansible.builtin.command:
+    cmd: >-
+      qm set {{ docker_vm.vmid }}
+      --scsi0 {{ vm_storage }}:vm-{{ docker_vm.vmid }}-disk-0
+  when: "'scsi0:' not in vm_config.stdout"
+
+- name: Configureer cloud-init, netwerk en boot
+  ansible.builtin.command:
+    cmd: >-
+      qm set {{ docker_vm.vmid }}
+      --ide2 {{ cloudinit_storage }}:cloudinit
+      --ciuser root
+      --sshkeys /root/.ssh/Ansible_VM.pub
+      --ipconfig0 ip={{ docker_vm.ip }}/{{ netmask }},gw={{ gateway }}
+      --nameserver {{ gateway }}
+      --boot order=scsi0
+      --onboot 1
+      --vga std
+
+- name: Start de VM
+  ansible.builtin.command:
+    cmd: "qm start {{ docker_vm.vmid }}"
+  register: start_vm
+  changed_when: start_vm.rc == 0
+  failed_when:
+    - start_vm.rc != 0
+    - "'already running' not in (start_vm.stderr | lower)"
+
+- name: Toon resultaat
+  ansible.builtin.debug:
+    msg:
+      - "Node: {{ inventory_hostname }}"
+      - "VM: {{ docker_vm.name }}"
+      - "VMID: {{ docker_vm.vmid }}"
+      - "IP: {{ docker_vm.ip }}/{{ netmask }}"

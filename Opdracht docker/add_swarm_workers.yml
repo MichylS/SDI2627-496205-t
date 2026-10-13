@@ -1,0 +1,17 @@
+---
+- name: Voeg workers toe aan de dynamische inventory
+  ansible.builtin.add_host:
+    name: "{{ worker.name }}"
+    groups:
+      - swarm_workers
+      - swarm_nodes
+    ansible_host: "{{ worker.ip }}"
+    ansible_user: "{{ swarm_ssh_user }}"
+    ansible_ssh_private_key_file: "{{ swarm_ssh_private_key }}"
+    ansible_ssh_common_args: "{{ swarm_ssh_common_args }}"
+    swarm_name: "{{ swarm.name }}"
+    swarm_manager_name: "{{ swarm.manager.name }}"
+    swarm_manager_ip: "{{ swarm.manager.ip }}"
+  loop: "{{ worker_list }}"
+  loop_control:
+    loop_var: worker

@@ -1,0 +1,74 @@
+---
+- name: Maak dynamische inventory voor de afzonderlijke Docker Swarms
+  hosts: localhost
+  gather_facts: false
+  vars_files:
+    - Dockerswarm_vars.yml
+  tasks:
+    - name: Voeg managers toe aan de inventory
+      ansible.builtin.add_host:
+        name: "{{ swarm.manager.name }}"
+        groups:
+          - swarm_managers
+          - swarm_nodes
+        ansible_host: "{{ swarm.manager.ip }}"
+        ansible_user: "{{ swarm_ssh_user }}"
+        ansible_ssh_private_key_file: "{{ swarm_ssh_private_key }}"
+        ansible_ssh_common_args: "{{ swarm_ssh_common_args }}"
+        swarm_name: "{{ swarm.name }}"
+        swarm_manager_name: "{{ swarm.manager.name }}"
+        swarm_manager_ip: "{{ swarm.manager.ip }}"
+      loop: "{{ swarms }}"
+      loop_control:
+        loop_var: swarm
+
+    - name: Voeg workers toe aan de inventory
+      ansible.builtin.include_tasks: add_swarm_workers.yml
+      loop: "{{ swarms }}"
+      loop_control:
+        loop_var: swarm
+        label: "{{ swarm.name }}"
+      vars:
+        worker_list: "{{ swarm.workers | default([]) }}"
+
+- name: Initialiseer iedere Swarm-manager
+  hosts: swarm_managers
+  become: true
+  gather_facts: false
+  tasks:
+    - name: Controleer de huidige Swarm-status
+      ansible.builtin.command: docker info --format "{{ '{{.Swarm.LocalNodeState}}' }}"
+      register: manager_swarm_state
+      changed_when: false
+
+    - name: Initialiseer de Swarm
+      ansible.builtin.command:
+        cmd: "docker swarm init --advertise-addr {{ swarm_manager_ip }}"
+      when: manager_swarm_state.stdout != "active"
+
+    - name: Lees de worker join-token
+      ansible.builtin.command: docker swarm join-token -q worker
+      register: swarm_worker_token_result
+      changed_when: false
+
+    - name: Bewaar de token van deze Swarm-manager
+      ansible.builtin.set_fact:
+        swarm_worker_token: "{{ swarm_worker_token_result.stdout }}"
+
+- name: Laat iedere worker bij zijn eigen Swarm aansluiten
+  hosts: swarm_workers
+  become: true
+  gather_facts: false
+  tasks:
+    - name: Controleer de huidige Swarm-status
+      ansible.builtin.command: docker info --format "{{ '{{.Swarm.LocalNodeState}}' }}"
+      register: worker_swarm_state
+      changed_when: false
+
+    - name: Laat worker deelnemen aan de eigen Swarm
+      ansible.builtin.command:
+        cmd: >-
+          docker swarm join
+          --token {{ hostvars[swarm_manager_name].swarm_worker_token }}
+          {{ swarm_manager_ip }}:2377
+      when: worker_swarm_state.stdout != "active"
