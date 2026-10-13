@@ -1,0 +1,25 @@
+---
+- name: Installeer Docker Compose op alle Docker hosts
+  hosts: docker_hosts
+  become: true
+  gather_facts: true
+
+  tasks:
+    - name: Update apt cache
+      ansible.builtin.apt:
+        update_cache: yes
+
+    - name: Installeer het Docker Compose plugin pakket
+      ansible.builtin.apt:
+        name: docker-compose-plugin
+        state: present
+
+    - name: Controleer de Docker Compose versie
+      ansible.builtin.command:
+        cmd: docker compose version
+      register: compose_version
+      changed_when: false
+
+    - name: Toon de geïnstalleerde Docker Compose versie
+      ansible.builtin.debug:
+        msg: "Docker Compose versie op {{ inventory_hostname }}: {{ compose_version.stdout }}"

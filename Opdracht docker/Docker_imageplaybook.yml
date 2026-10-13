@@ -1,0 +1,59 @@
+---
+- name: Build Docker image en start container op alle Docker-hosts
+  hosts: docker_hosts
+  become: false        # we zijn al root op de remote hosts
+  gather_facts: false  # niet nodig voor deze simpele taak
+
+  vars:
+    project_dir: /storage_docker_image/simplidocker
+    image_name: simpli_image
+    container_name: simplilearn
+
+  tasks:
+
+    - name: Zorg dat de projectmap bestaat
+      ansible.builtin.file:
+        path: "{{ project_dir }}"
+        state: directory
+        mode: "0755"
+
+    - name: Plaats de Dockerfile
+      ansible.builtin.copy:
+        dest: "{{ project_dir }}/Dockerfile"
+        mode: "0644"
+        content: |
+          FROM ubuntu
+
+          LABEL org.opencontainers.image.authors="simpli"
+
+          RUN apt-get update
+
+          CMD ["echo", "Welcome to Simplilearn"]
+
+    - name: Bouw de Docker image
+      ansible.builtin.command:
+        cmd: "docker build -t {{ image_name }} ."
+        chdir: "{{ project_dir }}"
+      register: build_result
+      changed_when: "'Successfully tagged' in build_result.stdout or 'naming to' in build_result.stderr"
+
+    - name: Toon build output
+      ansible.builtin.debug:
+        var: build_result.stdout_lines
+
+    - name: Verwijder bestaande container (indien aanwezig)
+      ansible.builtin.command:
+        cmd: "docker rm -f {{ container_name }}"
+      register: rm_result
+      failed_when: false
+      changed_when: "'No such container' not in rm_result.stderr"
+
+    - name: Start de nieuwe container
+      ansible.builtin.command:
+        cmd: "docker run --name {{ container_name }} {{ image_name }}"
+      register: run_result
+      changed_when: true
+
+    - name: Toon container output (Welcome to Simplilearn)
+      ansible.builtin.debug:
+        var: run_result.stdout_lines
