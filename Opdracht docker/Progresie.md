@@ -63,3 +63,70 @@ ssh-keygen -R docker-s2a
 ssh-keygen -R docker-s2b
 ssh-keygen -R docker-s3a
 ssh-keygen -R docker-s3b
+
+ook met docker instal is het dat het niet domain kan resolven omdat het proebeert op gateway dus code aangpast dat het dns op 1.1.1.1 en 8.8.8.8 doet
+
+OPdracht 2 maak gebruik van ipvlan 3 want die kan makelijk subnetten en moet alleen een fix vinden zodat nodes kunnen zien waar het heen moet.
+dit los ik op om de ip route meetgeven omdat die bridege een switch is en geen router. 
+
+
+
+#!/bin/bash
+set -euo pipefail
+
+DOCKER_HOST_IP="10.24.20.71"
+
+ip route replace 192.168.94.0/24 via "$DOCKER_HOST_IP"
+ip route replace 192.168.95.0/24 via "$DOCKER_HOST_IP"
+
+echo "Routes ingesteld:"
+ip route get 192.168.94.10
+ip route get 192.168.95.10
+
+
+Deze routes blijven actief totdat ze worden verwijderd of het systeem opnieuw wordt gestart. Voor permanente configuratie kun je het script als systemd-service laten uitvoeren bij het opstarten, of de routes opnemen in de bestaande netwerkconfiguratie van de betreffende nodes.
+
+problemen met opslag dus die nog verhogen met rezise
+
+qm resize 173 scsi0 20G
+apt-get update
+apt-get install -y cloud-guest-utils
+growpart /dev/sda 1
+resize2fs /dev/sda1
+
+daarna compose gemaakt emt commands turtial
+
+![alt text](image-2.png)
+
+Het toevegen werkt lettrijk niet dus vraag er later aan
+verder uitleg . Maak een korte beschrijving hoe je meerdere subnetten kunt creëren met Docker en waarom dit nuttig kan zijn. Plaats
+deze ook op je reposito
+
+Hierdoor zijn de cointainer van elkaaf af heb je niet alleen maar broadcast verkeer verder zou je firewl setting op de subnetten kunnen zetten en ristriteis
+
+cointainer wil niet toevagen aan subnetets
+
+docker network create -d ipvlan -- subnet 192.168.96.0/24 -o parent=eth0 -o ipvlan_mode=l3 -- subnet 192.168.97.0 sql
+
+
+
+dan traffic ![alt text](image-3.png)
+
+gwn turturial gevolg
+![alt text](image-4.png)
+
+Wat is een reverse proxy?
+Een reverse proxy is een server die tussen clients en backendservers staat. Clients sturen hun verzoek naar de reverse proxy, en die stuurt het door naar de juiste backendserver. De client weet niet welke server hij uiteindelijk te spreken krijgt — hij praat alleen met de proxy.
+
+Het simpele plaatje
+text
+Zonder reverse proxy:
+
+Client ──────────────► Backendserver
+
+
+Met reverse proxy:
+
+Client ───► Reverse proxy ───► Backendserver 1
+                          ├──► Backendserver 2
+                          └──► Backendserver 3

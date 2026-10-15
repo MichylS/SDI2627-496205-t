@@ -1,0 +1,42 @@
+
+services:
+  mysql-94:
+    image: mysql:8.0
+    container_name: mysql-94
+    restart: unless-stopped
+    environment:
+      MYSQL_ROOT_PASSWORD: secret
+      MYSQL_DATABASE: database94
+    networks:
+      ipvlan-net:
+        ipv4_address: 192.168.94.10
+    volumes:
+      - mysql94-data:/var/lib/mysql
+
+  mysql-95:
+    image: mysql:8.0
+    container_name: mysql-95
+    restart: unless-stopped
+    environment:
+      MYSQL_ROOT_PASSWORD: secret
+      MYSQL_DATABASE: database95
+    networks:
+      ipvlan-net:
+        ipv4_address: 192.168.95.10
+    volumes:
+      - mysql95-data:/var/lib/mysql
+
+networks:
+  ipvlan-net:
+    driver: ipvlan
+    driver_opts:
+      parent: eth0
+      ipvlan_mode: l3
+    ipam:
+      config:
+        - subnet: 192.168.94.0/24
+        - subnet: 192.168.95.0/24
+
+volumes:
+  mysql94-data:
+  mysql95-data:

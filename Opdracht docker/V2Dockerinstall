@@ -1,0 +1,102 @@
+---
+- name: Docker installeren op iedere Debian/Ubuntu-host
+  hosts: docker_hosts
+  become: true
+  gather_facts: true
+
+  tasks:
+    - name: Controleer ondersteund besturingssysteem
+      ansible.builtin.assert:
+        that:
+          - ansible_facts.os_family == "Debian"
+        fail_msg: "Deze playbook ondersteunt alleen Debian en Ubuntu."
+
+    - name: Wacht tot cloud-init APT heeft vrijgegeven
+      ansible.builtin.shell:
+        cmd: >-
+          while fuser /var/lib/apt/lists/lock /var/lib/dpkg/lock-frontend
+          /var/lib/dpkg/lock >/dev/null 2>&1; do sleep 5; done
+      changed_when: false
+      timeout: 300
+
+    - name: Configureer netplan met vaste DNS (DHCP-DNS negeren)
+      ansible.builtin.copy:
+        dest: /etc/netplan/99-docker-dns.yaml
+        mode: "0600"
+        content: |
+          network:
+            version: 2
+            ethernets:
+              eth0:
+                dhcp4: true
+                dhcp4-overrides:
+                  use-dns: false
+                nameservers:
+                  addresses: [1.1.1.1, 8.8.8.8]
+                  search: [sils.hanze.nl]
+      register: netplan_cfg
+
+    - name: Pas netplan toe
+      ansible.builtin.command: netplan apply
+      when: netplan_cfg.changed
+      changed_when: true
+
+    - name: Installeer vereiste pakketten
+      ansible.builtin.apt:
+        name:
+          - ca-certificates
+          - curl
+          - gnupg
+        state: present
+        update_cache: true
+        cache_valid_time: 0
+        lock_timeout: 300
+
+    - name: Maak Docker keyring-directory
+      ansible.builtin.file:
+        path: /etc/apt/keyrings
+        state: directory
+        mode: "0755"
+
+    - name: Installeer Docker repository-sleutel
+      ansible.builtin.get_url:
+        url: https://download.docker.com/linux/{{ ansible_facts.distribution | lower }}/gpg
+        dest: /etc/apt/keyrings/docker.asc
+        mode: "0644"
+
+    - name: Configureer Docker repository
+      ansible.builtin.apt_repository:
+        repo: >-
+          deb [arch={{ ansible_facts.architecture | replace('x86_64', 'amd64') }}
+          signed-by=/etc/apt/keyrings/docker.asc]
+          https://download.docker.com/linux/{{ ansible_facts.distribution | lower }}
+          {{ ansible_facts.distribution_release }} stable
+        filename: docker
+        state: present
+
+    - name: Installeer Docker Engine en compose-plugin
+      ansible.builtin.apt:
+        name:
+          - docker-ce
+          - docker-ce-cli
+          - containerd.io
+          - docker-buildx-plugin
+          - docker-compose-plugin
+        state: present
+        update_cache: true
+        lock_timeout: 300
+
+    - name: Activeer Docker bij boot
+      ansible.builtin.service:
+        name: docker
+        state: started
+        enabled: true
+
+    - name: Controleer Docker
+      ansible.builtin.command: docker version --format '{{ "{{.Server.Version}}" }}'
+      register: docker_version
+      changed_when: false
+
+    - name: Toon resultaat
+      ansible.builtin.debug:
+        msg: "{{ inventory_hostname }} draait Docker {{ docker_version.stdout }}"
