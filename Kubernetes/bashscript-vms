@@ -1,0 +1,114 @@
+
+cat > /root/create-k8s-vms.sh <<'SCRIPT'
+#!/usr/bin/env bash
+set -Eeuo pipefail
+
+# Kubernetes leerproject - Proxmox VM's
+# VM 801: controlplane
+# VM 802: worker 1
+# VM 803: worker 2
+
+STORAGE="Vmpool"
+ISO="local:iso/ubuntu-24.04.5-live-server-amd64.iso"
+BRIDGE="vmbr0"
+
+declare -a IDS=(801 802 803)
+declare -a NAMES=(k8s-control k8s-worker1 k8s-worker2)
+declare -a CPUS=(2 1 1)
+declare -a RAM=(2048 3072 3072)
+declare -a IPS=(10.24.20.51 10.24.20.52 10.24.20.53)
+
+if [[ $EUID -ne 0 ]]; then
+    echo "FOUT: voer dit script als root uit."
+    exit 1
+fi
+
+echo "===== VOORCONTROLES ====="
+
+# Controleer dat geen van de VM-ID's al bestaat.
+for id in "${IDS[@]}"; do
+    if qm status "$id" >/dev/null 2>&1; then
+        echo "FOUT: VM-ID $id bestaat al. Er zijn geen VM's aangemaakt."
+        exit 1
+    fi
+done
+
+# Controleer opslag en ISO.
+if ! pvesm status | awk '$1=="Vmpool" && $3=="active"{ok=1} END{exit !ok}'; then
+    echo "FOUT: opslag Vmpool is niet actief."
+    exit 1
+fi
+
+if ! pvesm list "$STORAGE" >/dev/null 2>&1; then
+    echo "FOUT: opslag $STORAGE kan niet worden gelezen."
+    exit 1
+fi
+
+if ! pvesm path "$ISO" >/dev/null 2>&1; then
+    echo "FOUT: ISO $ISO is niet beschikbaar."
+    exit 1
+fi
+
+if ! grep -qE "^[[:space:]]*auto ${BRIDGE}$" /etc/network/interfaces; then
+    echo "WAARSCHUWING: controleer of bridge $BRIDGE correct is geconfigureerd."
+fi
+
+echo
+echo "===== VOORGESTELDE CONFIGURATIE ====="
+for i in "${!IDS[@]}"; do
+    echo "VM ${IDS[$i]} | ${NAMES[$i]} | ${CPUS[$i]} vCPU | ${RAM[$i]} MB RAM | 25 GB disk | ${IPS[$i]}"
+done
+echo
+echo "Opslag: $STORAGE"
+echo "Netwerkbridge: $BRIDGE"
+echo "Installatie-ISO: $ISO"
+echo
+echo "Let op: de IP-adressen worden later in Ubuntu ingesteld."
+echo "Controleer vooraf dat deze adressen niet door andere apparaten worden gebruikt."
+echo "Dit script maakt nieuwe VM's aan en wijzigt de Proxmox-configuratie."
+
+read -r -p "Typ JA om de drie VM's aan te maken: " CONFIRM
+if [[ "$CONFIRM" != "JA" ]]; then
+    echo "Geannuleerd. Er zijn geen VM's aangemaakt."
+    exit 0
+fi
+
+for i in "${!IDS[@]}"; do
+    id="${IDS[$i]}"
+    name="${NAMES[$i]}"
+
+    echo
+    echo "===== VM $id ($name) AANMAKEN ====="
+
+    qm create "$id" \
+        --name "$name" \
+        --ostype l26 \
+        --machine q35 \
+        --memory "${RAM[$i]}" \
+        --cores "${CPUS[$i]}" \
+        --sockets 1 \
+        --cpu x86-64-v2-AES \
+        --scsihw virtio-scsi-single \
+        --scsi0 "${STORAGE}:25,discard=on" \
+        --ide2 "${ISO},media=cdrom" \
+        --net0 "virtio,bridge=${BRIDGE}" \
+        --boot 'order=ide2;scsi0' \
+        --onboot 1
+
+    echo "VM $id aangemaakt."
+done
+
+echo
+echo "===== RESULTAAT ====="
+qm list
+
+echo
+echo "VM's zijn aangemaakt maar nog niet gestart."
+echo "Controleer ze met:"
+echo "  qm config 801"
+echo "  qm config 802"
+echo "  qm config 803"
+SCRIPT
+
+chmod 700 /root/create-k8s-vms.sh
+bash -n /root/create-k8s-vms.sh && echo "Scriptcontrole geslaagd."
