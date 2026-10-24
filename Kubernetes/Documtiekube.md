@@ -580,3 +580,205 @@ kubectl create configmap nginx-config \
   --dry-run=client -o yaml | kubectl apply -f -
 
   zat in het veerkde blok 
+
+
+## Stap 5: Database + Adminer in aparte namespace
+
+**Doel:** Database en Adminer draaien in aparte namespace met PersistentVolumeClaim (PVC).
+
+**Acties:**
+1. Maak aparte namespace voor database.
+2. Start een database Deployment en Adminer Deployment in die namespace.
+3. Koppel persistent storage (PVC) aan de database.
+4. Test toegang tot Adminer en communicatie met database.
+
+**Te laten zien:**
+* `kubectl get ns` – lijst van namespaces
+* `kubectl get all -n <namespace>` – lijst van resources
+* `kubectl get pvc` – lijst van PersistentVolumeClaims
+
+s@k8s-control:~/kube$ kubectl get ns
+kubectl get all -n database
+kubectl get pvc -n database
+kubectl get storageclass
+NAME                 STATUS   AGE
+database             Active   39m
+default              Active   41h
+kube-flannel         Active   41h
+kube-node-lease      Active   41h
+kube-public          Active   41h
+kube-system          Active   41h
+local-path-storage   Active   27m
+web                  Active   41h
+NAME                           READY   STATUS    RESTARTS   AGE
+pod/adminer-86f5d5f866-xqhrv   1/1     Running   0          2m17s
+pod/mariadb-5546769757-5mv4r   1/1     Running   0          20m
+
+NAME                      TYPE        CLUSTER-IP      EXTERNAL-IP   PORT(S)          AGE
+service/adminer-service   NodePort    10.100.96.117   <none>        8080:32761/TCP   117s
+service/mariadb-service   ClusterIP   10.103.43.239   <none>        3306/TCP         20m
+
+NAME                      READY   UP-TO-DATE   AVAILABLE   AGE
+deployment.apps/adminer   1/1     1            1           2m17s
+deployment.apps/mariadb   1/1     1            1           20m
+
+NAME                                 DESIRED   CURRENT   READY   AGE
+replicaset.apps/adminer-86f5d5f866   1         1         1       2m17s
+replicaset.apps/mariadb-5546769757   1         1         1       20m
+NAME          STATUS   VOLUME                                     CAPACITY   ACCESS MODES   STORAGECLASS   VOLUMEATTRIBUTESCLASS   AGE
+mariadb-pvc   Bound    pvc-f2cd2c0c-c75d-486f-95f1-b61e98e7e5b0   2Gi        RWO            local-path     <unset>                 24m
+NAME         PROVISIONER             RECLAIMPOLICY   VOLUMEBINDINGMODE      ALLOWVOLUMEEXPANSION   AGE
+local-path   rancher.io/local-path   Delete          WaitForFirstConsumer   false                  27m
+ms@k8s-control:~/kube$ 
+
+**Documentatie:**
+* Hoe namespaces isolatie bieden.
+Een namespace is eigenlijk een logische map binnen je Kubernetes-cluster. Je stopt daar je resources in (pods, services, PVC’s, enz.) en houdt ze gescheiden van de rest.
+Objecten leven in een namespace. Een pod, service of PVC hoort bij één namespace.
+
+Dezelfde naam mag dubbel voorkomen. Je kunt in namespace database een service db hebben en in namespace webshop ook een service db. Geen conflict.
+
+Overzicht. kubectl get pods -n database laat alleen de pods van die namespace zien.
+
+RBAC per namespace. Je kunt een student/team alleen rechten geven in bijvoorbeeld namespace webshop, en niet in database.
+
+ResourceQuota per namespace. Je kunt per namespace een maximum zetten op CPU, memory of aantal pods.
+
+Dat is dus al een vorm van scheiding: gebruikers, namen, rechten en quota zijn per namespace geregeld.
+
+
+* Waarom PVC belangrijk is.
+
+en pod is vluchtig. Als een pod crasht, opnieuw wordt gestart of verplaatst naar een andere node, dan is alles wat alleen in de pod zelf stond weg.
+
+Voor je database is dat een ramp: dan ben je je tabellen en testdata kwijt.
+
+Een PVC (Persistent Volume Claim) vraag je aan als het ware om opslag die blijft bestaan, los van de pod. Die opslag wordt gekoppeld aan een Persistent Volume (PV). De pod mount die opslag, maar de data leeft daarbuiten.
+
+
+
+
+  Stap 5.1 — Namespace en opslag controleren
+Eerst controleren we of Kubernetes op jouw cluster opslag voor een PVC kan aanmaken. Dat is belangrijk: een PVC aanvragen werkt niet automatisch als er geen StorageClass of andere opslagvoorziening is geconfigureerd.
+
+kubectl get storageclass
+kubectl get pv
+No resources found
+No resources found
+ms@k8s-control:~$ 
+
+tap 5.2a — Lokale opslagvoorziening installeren
+We gebruiken de Local Path Provisioner van Rancher. Voer op k8s-control dit commando uit:
+
+Gebruik de officiële stabiele versie van het manifest: Local Path Provisioner-installatiemanifest\
+
+kubectl apply -f https://raw.githubusercontent.com/rancher/local-path-provisioner/v0.0.37/deploy/local-path-storage.yaml
+
+Controleren of de installatie gelukt is:
+kubectl get pods -n local-path-storage
+kubectl get storageclass
+
+Stap 5.3 — Een PVC voor MariaDB maken
+We maken nu een PersistentVolumeClaim van 2 GiB. Die opslag wordt gebruikt voor de databasebestanden.
+
+cat <<'EOF' > database-pvc.yaml
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: mariadb-pvc
+  namespace: database
+spec:
+  accessModes:
+    - ReadWriteOnce
+  storageClassName: local-path
+  resources:
+    requests:
+      storage: 2Gi
+EOF
+
+2. Maak de PVC aan
+kubectl apply -f database-pvc.yaml
+
+Stap 5.4 — MariaDB-deployment maken
+We gebruiken MariaDB met een interne Kubernetes-Service. De database wordt dus niet rechtstreeks vanaf je laptop opengesteld; Adminer zal er binnen het cluster mee verbinden.
+
+1. Maak een wachtwoord aan voor de database
+We slaan de wachtwoorden op in een Kubernetes Secret in plaats van ze rechtstreeks in het Deployment-bestand te zetten.
+
+ms@k8s-control:~/kube$ kubectl create secret generic mariadb-secret \
+  --namespace=database \
+  --from-literal=MARIADB_ROOT_PASSWORD='Admin!1234'
+
+  2. Maak het Deployment-bestand
+cat <<'EOF' > mariadb-deployment.yaml
+
+Maak vervolgens een interne Service:
+kubectl expose deployment mariadb \
+  --name=mariadb-service \
+  --type=ClusterIP \
+  --port=3306 \
+  --target-port=3306 \
+  --namespace=database
+
+  4. Controleer de status
+kubectl get pods -n database
+kubectl get deployments -n database
+kubectl get pvc -n database
+kubectl get services -n database
+
+alles is er
+
+Stap 5.5 — Adminer installeren
+
+cat <<'EOF' > adminer-deployment.yaml
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: adminer
+  namespace: database
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: adminer
+  template:
+    metadata:
+      labels:
+        app: adminer
+    spec:
+      containers:
+        - name: adminer
+          image: adminer:latest
+          ports:
+            - containerPort: 8080
+          env:
+            - name: ADMINER_DEFAULT_SERVER
+              value: mariadb-service
+EOF
+
+Adminer gebruikt poort 8080. De omgevingsvariabele stelt mariadb-service in als standaard databaseserver. Dat is de interne Kubernetes-Service die we net hebben gemaakt.
+
+Maak daarna een Service om Adminer te bereiken via een NodePort:
+kubectl expose deployment adminer \
+  --name=adminer-service \
+  --type=NodePort \
+  --port=8080 \
+  --target-port=8080 \
+  --namespace=database
+
+
+3. Controleer of Adminer draait
+kubectl get pods -n database
+kubectl get deployments -n database
+kubectl get services -n database
+
+openen op http://10.24.20.51:32761/
+Veld	Waarde
+Systeem	MySQL
+Server	mariadb-service
+Gebruikersnaam	root
+Wachtwoord	Admin!1234
+Database	Leeg laten
+
+![alt text](image-3.png)
+![alt text](image-4.png)
