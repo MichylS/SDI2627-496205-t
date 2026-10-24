@@ -239,3 +239,344 @@ Wil je een node updaten of rebooten? Met 2 workers kun je de ene node leeg laten
 Je netwerk tussen nodes wordt echt getest
 Dit is misschien wel de belangrijkste voor jouw opdracht: met 2 workers moet een Pod op node A kunnen praten met een Pod op node B. Dat is precies wat je netwerkplugin (Calico/Flannel) en je --pod-network-cidr regelen. Met 1 worker test je dat nooit — alles zit dan op dezelfde machine.
 
+
+
+## Stap 2: NGINX Deployment maken
+
+**Doel:** NGINX pods draaien en beheren via Deployment.
+
+**Acties:**
+1. Maak een NGINX Deployment met `x` replicas.
+2. Controleer status van Deployment en Pods via `kubectl get deployments` en `kubectl get pods`.
+
+**Te laten zien:**
+* Output van `kubectl describe deployment <nginx-deployment>`
+ kubectl describe deployment nginx -n web
+Name:                   nginx
+Namespace:              web
+CreationTimestamp:      Thu, 22 Oct 2026 18:58:24 +0000
+Labels:                 app=nginx
+Annotations:            deployment.kubernetes.io/revision: 1
+Selector:               app=nginx
+Replicas:               2 desired | 2 updated | 2 total | 2 available | 0 unavailable
+StrategyType:           RollingUpdate
+MinReadySeconds:        0
+RollingUpdateStrategy:  25% max unavailable, 25% max surge
+Pod Template:
+  Labels:  app=nginx
+  Containers:
+   nginx:
+    Image:         nginx:stable
+    Port:          <none>
+    Host Port:     <none>
+    Environment:   <none>
+    Mounts:        <none>
+  Volumes:         <none>
+  Node-Selectors:  <none>
+  Tolerations:     <none>
+Conditions:
+  Type           Status  Reason
+  ----           ------  ------
+  Available      True    MinimumReplicasAvailable
+  Progressing    True    NewReplicaSetAvailable
+OldReplicaSets:  <none>
+NewReplicaSet:   nginx-dc7b954b5 (2/2 replicas created)
+Events:
+  Type    Reason             Age    From                   Message
+  ----    ------             ----   ----                   -------
+  Normal  ScalingReplicaSet  3m13s  deployment-controller  Scaled up replica set nginx-dc7b954b5 from 0 to 2
+ms@k8s-control:~$ 
+
+
+* Output van `kubectl get pods -o wide`
+ kubectl get pods -o wide -n web
+NAME                    READY   STATUS    RESTARTS   AGE     IP           NODE          NOMINATED NODE   READINESS GATES
+nginx-dc7b954b5-7t9rh   1/1     Running   0          4m31s   10.244.3.2   k8s-worker2   <none>           <none>
+nginx-dc7b954b5-ttr22   1/1     Running   0          4m31s   10.244.1.2   k8s-worker1   <none>           <none>
+ms@k8s-control:~$ 
+
+
+
+
+**Documentatie:**
+* Redenering waarom je hebt gekozen voor `x` replicas.
+Ik heb twee replicas gekozen om de beschikbaarheid te verbeteren en te laten zien hoe Kubernetes meerdere instanties van dezelfde applicatie beheert. De Pods draaien op verschillende worker-nodes. Hierdoor is de applicatie minder afhankelijk van één worker-node. Een Deployment biedt bovendien automatische vervanging van uitgevallen Pods en ondersteunt updates.
+
+* Voordeel van Deployment t.o.v. losse Pods.
+Losse Pod: je maakt hem aan met kubectl run of een los YAML-bestand. Crasht hij, of wordt hij verwijderd? Dan is hij weg. Niemand maakt hem opnieuw aan.
+
+Deployment: je zegt "ik wil 3 kopieën van deze Pod". Crasht er eentje, dan ziet de controller-manager dat en start automatisch een nieuwe op. Zonder dat jij iets doet.
+
+Met een losse Pod ben jij de beheerder. Met een Deployment is Kubernetes dat.
+
+
+NGINX Deployment en NodePort
+
+Voer op k8s-control uit:
+kubectl create namespace web
+
+Stap 9.2 — NGINX Deployment aanmaken
+Voer uit:
+kubectl create deployment nginx --image=nginx:stable --replicas=2 --namespace=web
+
+
+Dit maakt twee NGINX-Pods. Kubernetes probeert ze over de beschikbare nodes te verdelen; omdat we drie nodes hebben, kunnen we straks controleren waar ze terechtkomen.
+
+Stap 9.3 — NodePort-service aanmaken
+Voer uit:
+kubectl expose deployment nginx \
+  --name=nginx-nodeport \
+  --type=NodePort \
+  --port=80 \
+  --target-port=80 \
+  --namespace=web
+
+
+De service maakt poort 80 van de NGINX-Pods bereikbaar via een NodePort op de nodes. Kubernetes kiest standaard een poort uit het bereik 30000–32767.
+
+ms@k8s-control:~$ kubectl get deployments -n web
+kubectl get pods -o wide -n web
+kubectl get services -n web
+NAME    READY   UP-TO-DATE   AVAILABLE   AGE
+nginx   2/2     2            2           50s
+NAME                    READY   STATUS    RESTARTS   AGE   IP           NODE          NOMINATED NODE   READINESS GATES
+nginx-dc7b954b5-7t9rh   1/1     Running   0          50s   10.244.3.2   k8s-worker2   <none>           <none>
+nginx-dc7b954b5-ttr22   1/1     Running   0          50s   10.244.1.2   k8s-worker1   <none>           <none>
+NAME             TYPE       CLUSTER-IP      EXTERNAL-IP   PORT(S)        AGE
+nginx-nodeport   NodePort   10.98.160.224   <none>        80:32759/TCP   24s
+
+testen vanaf laptop curl http://10.24.20.51:32759
+
+
+--
+
+## Stap 3: NGINX Service configureren
+
+**Doel:** NGINX bereikbaar maken via NodePort of ClusterIP.
+
+**Acties:**
+1. Maak een Service voor de NGINX Deployment (type NodePort).
+2. Test via `curl http://<node-ip>:<port>` of in browser.
+
+C:\Users\michy>curl http://10.24.20.51:32759
+<!DOCTYPE html>
+<html>
+<head>
+<title>Welcome to nginx!</title>
+<style>
+html { color-scheme: light dark; }
+body { width: 35em; margin: 0 auto;
+font-family: Tahoma, Verdana, Arial, sans-serif; }
+</style>
+</head>
+<body>
+<h1>Welcome to nginx!</h1>
+<p>If you see this page, nginx is successfully installed and working.
+Further configuration is required for the web server, reverse proxy, 
+API gateway, load balancer, content cache, or other features.</p>
+
+<p>For online documentation and support please refer to
+<a href="https://nginx.org/">nginx.org</a>.<br/>
+To engage with the community please visit
+<a href="https://community.nginx.org/">community.nginx.org</a>.<br/>
+For enterprise grade support, professional services, additional 
+security features and capabilities please refer to
+<a href="https://f5.com/nginx">f5.com/nginx</a>.</p>
+
+<p><em>Thank you for using nginx.</em></p>
+</body>
+</html>
+
+**Te laten zien:**
+* `kubectl get svc`
+ms@k8s-control:~$ kubectl get svc -n web
+NAME             TYPE       CLUSTER-IP      EXTERNAL-IP   PORT(S)        AGE
+nginx-nodeport   NodePort   10.98.160.224   <none>        80:32759/TCP   7m16s
+ms@k8s-control:~$ 
+* Screenshot van browser of curl die NGINX bereikt
+![alt text](image-1.png)
+
+**Documentatie:**
+* Uitleg hoe Service verkeer naar de pods verdeelt.
+De Service gebruikt de labels van de Deployment om de bijbehorende Pods als endpoints te selecteren. Kubernetes-netwerkregels zorgen ervoor dat verkeer naar de Service bij een geschikte Pod terechtkomt. De Service biedt zo één stabiel toegangspunt, ook wanneer Pods opnieuw worden aangemaakt of hun IP-adres verandert.
+* Waarom NodePort handig is in een multi-node cluster.
+NodePort maakt de applicatie bereikbaar via het IP-adres van iedere geschikte clusternode op dezelfde toegewezen poort. Dat is handig voor een leeromgeving zonder externe load balancer. Voor productieomgevingen zijn bijvoorbeeld een Ingress-controller of een externe load balancer vaak geschikter.
+
+
+
+
+## Stap 4: Apache-webservers toevoegen
+
+**Doel:** Twee Apache-webservers draaien in dezelfde namespace als NGINX en bereikbaar via NGINX reverse proxy.
+
+**Acties:**
+1. Start 2 Apache Deployments.
+2. Koppel ze aan NGINX Deployment zodat NGINX verkeer naar beide Apache-pods verdeelt.
+3. Test via browser of curl dat beide Apache servers bereikbaar zijn via NGINX.
+
+**Te laten zien:**
+* `kubectl get deployments` en `kubectl get pods`
+
+ kubectl get deployments -n web
+kubectl get pods -o wide -n web
+kubectl get services -n web
+kubectl get endpointslices -n web \
+  -l kubernetes.io/service-name=apache-service
+NAME     READY   UP-TO-DATE   AVAILABLE   AGE
+apache   2/2     2            2           67m
+nginx    2/2     2            2           84m
+NAME                      READY   STATUS    RESTARTS   AGE    IP           NODE          NOMINATED NODE   READINESS GATES
+apache-7966cd85bc-p4zv4   1/1     Running   0          67m    10.244.3.3   k8s-worker2   <none>           <none>
+apache-7966cd85bc-sz72t   1/1     Running   0          67m    10.244.1.3   k8s-worker1   <none>           <none>
+nginx-6cf7778494-656xd    1/1     Running   0          3m6s   10.244.3.5   k8s-worker2   <none>           <none>
+nginx-6cf7778494-859wv    1/1     Running   0          3m4s   10.244.1.5   k8s-worker1   <none>           <none>
+NAME             TYPE        CLUSTER-IP       EXTERNAL-IP   PORT(S)        AGE
+apache-service   ClusterIP   10.100.187.108   <none>        80/TCP         65m
+nginx-nodeport   NodePort    10.98.160.224    <none>        80:32759/TCP   84m
+NAME                   ADDRESSTYPE   PORTS   ENDPOINTS               AGE
+apache-service-ljmqm   IPv4          80      10.244.3.3,10.244.1.3   65m
+
+* Screenshot van NGINX die Apache-pods serveert
+![alt text](image-2.png)
+**Documentatie:**
+* Waarom meerdere Apache-servers in dezelfde namespace.
+De namespace web groepeert de onderdelen van dezelfde webapplicatie. De twee replicas bieden extra capaciteit en maken het mogelijk om de verdeling van verzoeken te demonstreren. Kubernetes kan een uitgevallen Pod vervangen, maar twee replicas garanderen op zichzelf geen volledige beschikbaarheid.
+
+* Hoe NGINX het verkeer verdeelt.
+NGINX stuurt verzoeken naar apache-service. Kubernetes gebruikt de Service-endpoints om het verkeer naar geschikte Apache-Pods te leiden. Omdat de backend meerdere replicas heeft, kan het verkeer over beide servers worden verdeeld. De gekozen Apache-hostname maakt zichtbaar welke Pod een verzoek heeft verwerkt.
+
+
+
+
+
+We bouwen het in drie delen:
+1. Twee Apache-Pods maken in dezelfde web-namespace.
+2. Een interne Kubernetes Service maken die beide Apache-Pods kan bereiken.
+3. NGINX configureren als reverse proxy en testen of de verzoeken bij beide Apache-servers 
+aankomen.
+
+We gebruiken een herkenbare webpagina per Pod, zodat je tijdens de demo kunt aantonen welke Apache-server het verzoek heeft verwerkt.
+
+cat <<'EOF' > apache-deployment.yaml
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: apache
+  namespace: web
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: apache
+  template:
+    metadata:
+      labels:
+        app: apache
+    spec:
+      containers:
+        - name: apache
+          image: httpd:2.4
+          ports:
+            - containerPort: 80
+          command: ["sh", "-c"]
+          args:
+            - 'echo "Apache server: $HOSTNAME" > /usr/local/apache2/htdocs/index.html && httpd-foreground'
+EOF
+
+kubectl apply -f apache-deployment.yaml
+
+
+Wat gebeurt hier?
+- replicas: 2 zorgt dat Kubernetes twee Apache-Pods probeert te draaien.
+- De container gebruikt de officiële Apache HTTP Server-image httpd:2.4.
+- De startopdracht schrijft de hostname van de Pod op de startpagina.
+- httpd-foreground houdt Apache actief, zodat Kubernetes de container als draaiend kan beheren.
+
+3. Maak een interne Service voor Apache
+NGINX heeft een stabiel adres nodig om de Apache-Pods te bereiken. Daarom maken we een ClusterIP-Service. Deze is intern in het cluster bereikbaar en selecteert beide Apache-Pods op basis van het label app: apache.
+
+kubectl expose deployment apache \
+  --name=apache-service \
+  --type=ClusterIP \
+  --port=80 \
+  --target-port=80 \
+  --namespace=web
+
+
+Controleer de Service en de endpoints:
+kubectl get svc -n web
+kubectl get endpoints apache-service -n web
+
+Stap 4.2 — NGINX configureren als reverse proxy
+We laten NGINX verzoeken naar / doorsturen naar apache-service. De interne DNS-naam van die Service is apache-service.web.svc.cluster.local; binnen dezelfde namespace werkt apache-service ook.
+
+staat in direcrty ngix
+
+cat <<'EOF' > nginx.conf
+events {}
+
+http {
+    upstream apache_backend {
+        server apache-service.web.svc.cluster.local:80;
+    }
+
+    server {
+        listen 80;
+
+        location / {
+            proxy_pass http://apache_backend;
+            proxy_set_header Host $host;
+            proxy_set_header X-Real-IP $remote_addr;
+        }
+    }
+}
+EOF
+
+
+
+Maak daarna de ConfigMap:
+kubectl create configmap nginx-config \
+  --from-file=default.conf=nginx.conf \
+  -n web \
+  --dry-run=client -o yaml | kubectl apply -f
+
+  kubectl patch deployment nginx -n web --type=strategic -p '
+spec:
+  template:
+    spec:
+      volumes:
+        - name: nginx-config
+          configMap:
+            name: nginx-config
+      containers:
+        - name: nginx
+          volumeMounts:
+            - name: nginx-config
+              mountPath: /etc/nginx/conf.d/default.conf
+              subPath: default.conf
+'
+
+Mijn eerdere configuratie bevatte events {} en http {}. Die horen in het hoofdbestand nginx.conf, niet in conf.d/default.conf. Excuses — we herstellen dit door alleen de ConfigMap aan te passen. Je Apache-Deployments en Service kunnen blijven staan
+
+cat <<'EOF' > nginx.conf
+upstream apache_backend {
+    server apache-service.web.svc.cluster.local:80;
+}
+
+server {
+    listen 80;
+
+    location / {
+        proxy_pass http://apache_backend;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+    }
+}
+EOF
+
+kubectl create configmap nginx-config \
+  --from-file=default.conf=nginx.conf \
+  -n web \
+  --dry-run=client -o yaml | kubectl apply -f -
+
+  zat in het veerkde blok 
