@@ -782,3 +782,434 @@ Database	Leeg laten
 
 ![alt text](image-3.png)
 ![alt text](image-4.png)
+
+om verder te gaan vergoot ik de root volume van de scijfen
+# Geef alle vrije ruimte aan het root-volume en vergroot het bestandssysteem mee (-r)
+sudo lvextend -r -l +100%FREE /dev/mapper/ubuntu--vg-ubuntu--lv
+
+# Controleer: Size hoort nu ongeveer 23-24G te zijn
+df -h /
+
+# helmchart maken
+Helm Charts & Jinja templating
+
+Maak een Helm chart voor de webapps.
+Laat zien: Helm chart structuur + helm install output.
+Documenteer: Hoe templating helpt bij dev/prod verschillen.
+
+Waar we de Helm-chart neerzetten: in nieuwe namespaces, helm-dev en helm-prod. Je huidige nginx in web laten we staan, want die hoort bij stap 2–4. Zo maken we de chart één keer en installeren we hem twee keer, met andere waarden voor dev en prod. Dat laat precies zien wat de docent vraagt: "Hoe templating helpt bij dev/prod verschillen".
+
+Ik voeg naast de Deployment en de Service ook een kleine ConfigMap toe met een eigen index.html. Dan zie je in de browser of je naar dev of prod kijkt.
+
+Stap 1 — Mappenstructuur
+
+# Maak een map voor de chart met daarin de verplichte map templates/
+mkdir -p ~/helm/nginx-chart/templates
+cd ~/helm
+Stap 2 — Chart.yaml (de "identiteitskaart" van de chart)
+
+cat <<'EOF' > nginx-chart/Chart.yaml
+# apiVersion v2 = Helm 3 chart-formaat
+apiVersion: v2
+name: nginx-chart
+description: Eigen Helm chart voor NGINX (portfolio opdracht)
+type: application
+# version = versie van de chart zelf, appVersion = versie van de app erin
+version: 0.1.0
+appVersion: "stable"
+EOF
+
+Stap 3 — values.yaml (de standaardwaarden, hier voor dev)
+
+cat <<'EOF' > nginx-chart/values.yaml
+# Aantal NGINX-pods
+replicaCount: 1
+
+# Welke container-image gebruikt wordt
+image:
+  repository: nginx
+  tag: stable
+
+# Hoe de app van buitenaf bereikbaar is
+service:
+  type: NodePort
+  port: 80
+  nodePort: 30080
+
+# Tekst op de webpagina, zodat je ziet welke omgeving draait
+environment: dev
+message: "Hallo vanuit de Helm chart"
+EOF
+
+cat <<'EOF' > values-prod.yaml
+# Prod: meer replicas voor beschikbaarheid, eigen poort en tekst
+replicaCount: 2
+service:
+  nodePort: 30081
+environment: prod
+message: "Productie-omgeving via Helm"
+EOF
+
+Stap 5 — De templates
+ConfigMap (de webpagina):
+
+
+cat <<'EOF' > nginx-chart/templates/configmap.yaml
+# Webpagina als ConfigMap; {{ }} wordt door Helm ingevuld uit values.yaml
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ .Release.Name }}-html
+  labels:
+    app: {{ .Release.Name }}
+data:
+  index.html: |
+    <h1>{{ .Values.message }}</h1>
+    <p>Omgeving: {{ .Values.environment }}</p>
+    <p>Release: {{ .Release.Name }} | Replicas: {{ .Values.replicaCount }}</p>
+EOF
+Deployment:
+
+
+cat <<'EOF' > nginx-chart/templates/deployment.yaml
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  # Releasenaam als naam, zo kun je de chart meerdere keren installeren
+  name: {{ .Release.Name }}
+  labels:
+    app: {{ .Release.Name }}
+spec:
+  replicas: {{ .Values.replicaCount }}
+  selector:
+    matchLabels:
+      app: {{ .Release.Name }}
+  template:
+    metadata:
+      labels:
+        app: {{ .Release.Name }}
+      annotations:
+        # Hash van de ConfigMap: verandert de pagina, dan herstarten de pods automatisch
+        checksum/config: {{ include (print $.Template.BasePath "/configmap.yaml") . | sha256sum }}
+    spec:
+      containers:
+        - name: nginx
+          image: "{{ .Values.image.repository }}:{{ .Values.image.tag }}"
+          ports:
+            - containerPort: 80
+          volumeMounts:
+            # Zet index.html uit de ConfigMap op de plek waar NGINX zijn pagina's zoekt
+            - name: html
+              mountPath: /usr/share/nginx/html
+      volumes:
+        - name: html
+          configMap:
+            name: {{ .Release.Name }}-html
+EOF
+Service:
+
+
+cat <<'EOF' > nginx-chart/templates/service.yaml
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ .Release.Name }}-svc
+spec:
+  type: {{ .Values.service.type }}
+  # Stuurt verkeer naar pods met hetzelfde app-label als de Deployment
+  selector:
+    app: {{ .Release.Name }}
+  ports:
+    - port: {{ .Values.service.port }}
+      targetPort: 80
+      {{- if eq .Values.service.type "NodePort" }}
+      # Alleen invullen als het type NodePort is (if-statement in de template)
+      nodePort: {{ .Values.service.nodePort }}
+      {{- end }}
+EOF
+Stap 6 — Controleren voordat je installeert
+
+# Toon de structuur van de chart (screenshot voor je portfolio)
+find nginx-chart -type f
+
+# Controleer de chart op fouten
+helm lint nginx-chart
+
+# Toon de YAML die Helm genereert, zonder iets te installeren
+helm template nginx-dev nginx-chart
+Stap 7 — Installeren: dev en prod uit dezelfde chart
+
+# Dev: gebruikt alleen values.yaml
+helm install nginx-dev nginx-chart -n helm-dev --create-namespace
+
+# Prod: values.yaml + overschrijvingen uit values-prod.yaml
+helm install nginx-prod nginx-chart -f values-prod.yaml -n helm-prod --create-namespace
+
+# Overzicht van alle Helm-releases
+helm list -A
+
+# Controleer de pods en services per omgeving
+kubectl get all -n helm-dev
+kubectl get all -n helm-prod
+Daarna test je het vanaf je laptop:
+
+
+curl http://10.24.20.51:30080
+curl http://10.24.20.51:30081
+Stap 8 — Laten zien dat Helm de app ook beheert (sterk voor de inzage)
+
+![alt text](image-5.png)
+
+# Upgrade: schaal dev naar 2 replicas zonder YAML met de hand aan te passen
+helm upgrade nginx-dev nginx-chart -n helm-dev --set replicaCount=2
+
+# Geschiedenis van de release (revision 1 en 2)
+helm history nginx-dev -n helm-dev
+
+# Terug naar de vorige versie
+helm rollback nginx-dev 1 -n helm-dev
+
+# Controleer dat er weer 1 pod draait
+kubectl get pods -n helm-dev
+
+De fout komt door mij. In de comment op regel 1 van configmap.yaml schreef ik {{ }}. Helm leest ook comments als template, en een lege {{ }} is ongeldig.
+
+Je kunt die regel direct aanpassen:
+
+
+# Vervang regel 1 door een comment zonder accolades
+sed -i '1s/.*/# Webpagina als ConfigMap; waarden tussen dubbele accolades komen uit values.yaml/' nginx-chart/templates/configmap.yaml
+
+# Controleer dat regel 1 goed is
+head -3 nginx-chart/templates/configmap.yaml
+
+
+Alles is gelukt. Hier is per stap wat er gebeurde.
+
+1. helm install (dev en prod)
+Helm vult de templates in met de values en stuurt de YAML die daaruit komt naar Kubernetes. Elke installatie heet een release en krijgt een eigen naam: nginx-dev en nginx-prod.
+
+Dev gebruikte alleen values.yaml. Dat gaf 1 replica op poort 30080.
+Prod gebruikte values.yaml, overschreven door values-prod.yaml. Dat gaf 2 replicas op poort 30081.
+Het is dezelfde chart, alleen met andere waarden. Dat laat je curl-output zien: twee verschillende pagina's uit één chart. Dat is het antwoord op de vraag "hoe helpt templating bij dev/prod".
+
+De pods stonden even op ContainerCreating. Dat is normaal, want de worker moest de nginx-image nog downloaden.
+
+2. helm upgrade --set replicaCount=2
+Je paste één waarde aan zonder een bestand te wijzigen. Helm maakte een nieuwe revision 2 en Kubernetes zette er een tweede pod bij.
+
+Omdat het aantal replicas ook op de webpagina staat, veranderde de ConfigMap mee. Daardoor veranderde de checksum/config-annotatie, en Kubernetes verving de pods via een rolling update. Daarom zie je een nieuwe ReplicaSet-hash: 55bb5c496d in plaats van 687d95c5b5.
+
+3. helm history
+Hier zie je elke wijziging als een genummerde revision. Helm houdt die bij, zodat je altijd terug kunt.
+
+4. helm rollback nginx-dev 1
+Helm zet de release terug naar de toestand van revision 1, met 1 replica en de oude pagina. Je kubectl get pods liep midden in die overgang: je ziet pods die starten en pods die stoppen tegelijk.
+
+Wacht een paar seconden en draai dan dit, voor een schone screenshot:
+
+
+# Er hoort nu weer 1 pod te draaien
+kubectl get pods -n helm-dev
+
+# History toont nu revision 3 met "Rollback to 1"
+helm history nginx-dev -n helm-dev
+
+# Pagina toont weer "Replicas: 1"
+curl http://10.24.20.51:30080
+
+![ANtwoorden helm](image-6.png)
+
+Helm maakt van losse YAML-bestanden één pakket (chart) met variabelen. Met dezelfde chart installeer ik dev en prod met andere instellingen (replicas, poort, tekst) via verschillende values-bestanden. Helm houdt elke wijziging bij als revision, waardoor upgraden en terugdraaien (rollback) met één commando kan.
+
+Helm vult de templates in met de values en stuurt de YAML die daaruit komt naar Kubernetes. Elke installatie heet een release en krijgt een eigen naam: nginx-dev en nginx-prod.
+
+Dev gebruikte alleen values.yaml. Dat gaf 1 replica op poort 30080.
+Prod gebruikte values.yaml, overschreven door values-prod.yaml. Dat gaf 2 replicas op poort 30081.
+Het is dezelfde chart, alleen met andere waarden. Dat laat je curl-output zien: twee verschillende pagina's uit één chart. Dat is het antwoord op de vraag "hoe helpt templating bij dev/prod".
+
+# jinja2 Deel
+
+We maken het als een klein Python-project op k8s-control:
+
+
+~/jinja/
+├── templates/k8s-app.yaml.j2   ← de Jinja-template
+├── values/dev.yaml             ← instellingen dev
+├── values/prod.yaml            ← instellingen prod
+├── render.py                   ← script dat template + values combineert
+└── output/                     ← gegenereerde Kubernetes-YAML
+Om het verschil met Helm duidelijk te laten zien, draait dev op nginx en prod op Apache (httpd). Beide komen uit dezelfde template.
+
+Stap 1 — Jinja installeren
+
+# Jinja2 en PyYAML via apt (Ubuntu 24.04 blokkeert pip op systeemniveau)
+sudo apt update
+sudo apt install -y python3-jinja2 python3-yaml
+
+# Mappen aanmaken
+mkdir -p ~/jinja/templates ~/jinja/values ~/jinja/output
+cd ~/jinja
+Stap 2 — De Jinja-template
+
+cat <<'EOF' > templates/k8s-app.yaml.j2
+{# Jinja-comment: verschijnt niet in de output. Genereert Namespace, Deployment en Service #}
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: {{ namespace }}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ app_name }}
+  namespace: {{ namespace }}
+  labels:
+    app: {{ app_name }}
+    # filter default: valt terug op dev als environment niet is opgegeven
+    environment: {{ environment | default("dev") }}
+spec:
+  replicas: {{ replicas }}
+  selector:
+    matchLabels:
+      app: {{ app_name }}
+  template:
+    metadata:
+      labels:
+        app: {{ app_name }}
+    spec:
+      containers:
+        - name: {{ app_name }}
+          image: {{ image }}
+          ports:
+            - containerPort: {{ port }}
+{% if env_vars %}
+          env:
+{% for key, value in env_vars.items() %}
+            # loop: maakt per item een omgevingsvariabele, naam in hoofdletters
+            - name: {{ key | upper }}
+              value: "{{ value }}"
+{% endfor %}
+{% endif %}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ app_name }}-svc
+  namespace: {{ namespace }}
+spec:
+  type: {{ service_type }}
+  selector:
+    app: {{ app_name }}
+  ports:
+    - port: {{ port }}
+      targetPort: {{ port }}
+{% if service_type == "NodePort" %}
+      nodePort: {{ node_port }}
+{% endif %}
+EOF
+Stap 3 — Waarden voor dev en prod
+
+cat <<'EOF' > values/dev.yaml
+# Instelbare waarden voor de dev-omgeving
+app_name: web-jinja
+namespace: jinja-dev
+environment: dev
+image: nginx:stable
+replicas: 1
+port: 80
+service_type: NodePort
+node_port: 30090
+env_vars:
+  app_env: development
+  log_level: debug
+EOF
+
+cat <<'EOF' > values/prod.yaml
+# Instelbare waarden voor de prod-omgeving: andere image, meer replicas
+app_name: web-jinja
+namespace: jinja-prod
+environment: prod
+image: httpd:2.4
+replicas: 2
+port: 80
+service_type: NodePort
+node_port: 30091
+env_vars:
+  app_env: production
+  log_level: warn
+EOF
+Stap 4 — Het render-script
+
+cat <<'EOF' > render.py
+#!/usr/bin/env python3
+# Vult de Jinja-template in met waarden uit een YAML-bestand
+import sys
+import yaml
+from jinja2 import Environment, FileSystemLoader, StrictUndefined
+
+# Gebruik: python3 render.py <waardenbestand> <outputbestand>
+values_file, output_file = sys.argv[1], sys.argv[2]
+
+# Lees de instelbare waarden in
+with open(values_file) as f:
+    values = yaml.safe_load(f)
+
+# StrictUndefined: stopt met een fout als een variabele ontbreekt
+# trim_blocks/lstrip_blocks: voorkomt lege regels door {% %}-regels
+env = Environment(
+    loader=FileSystemLoader("templates"),
+    undefined=StrictUndefined,
+    trim_blocks=True,
+    lstrip_blocks=True,
+)
+template = env.get_template("k8s-app.yaml.j2")
+
+# Template invullen en resultaat wegschrijven
+with open(output_file, "w") as f:
+    f.write(template.render(values))
+print(f"Gegenereerd: {output_file}")
+EOF
+Stap 5 — Genereren en controleren
+
+# YAML genereren voor beide omgevingen
+python3 render.py values/dev.yaml output/dev.yaml
+python3 render.py values/prod.yaml output/prod.yaml
+
+# Bekijk het resultaat (screenshot voor je portfolio)
+cat output/dev.yaml
+
+# Laat precies zien wat er verschilt tussen dev en prod
+diff output/dev.yaml output/prod.yaml
+
+# Controle door Kubernetes zelf, zonder iets aan te maken
+kubectl apply --dry-run=server -f output/dev.yaml
+kubectl apply --dry-run=server -f output/prod.yaml
+Let op: de dry-run kan bij de Deployment en Service de melding namespaces "jinja-dev" not found geven. Dat komt doordat de namespace in de dry-run nog niet echt bestaat. Je kunt die melding dan negeren, want bij stap 6 wordt hij gewoon eerst aangemaakt.
+
+Stap 6 — Toepassen en testen
+
+# De gegenereerde YAML echt toepassen
+kubectl apply -f output/dev.yaml
+kubectl apply -f output/prod.yaml
+
+# Controleer pods en services
+kubectl get all -n jinja-dev
+kubectl get all -n jinja-prod
+Vanaf je laptop:
+
+
+curl http://10.24.20.51:30090
+curl http://10.24.20.51:30091
+De eerste geeft de nginx-welkomstpagina, de tweede de Apache-pagina "It works!".
+
+Het verschil met Helm, voor je documentatie
+                                              Helm	                                                Jinja
+Template-taal	                    Go templates	                                            Jinja2 (Python)
+Wat het doet	                    Rendert en installeert, beheert de release	              Rendert alleen tekst; jij doet kubectl apply
+Geschiedenis/rollback           	Ja (helm history/rollback)                       	        Nee, alleen via Git
+Gebruikt in                     	Kubernetes-pakketten	                                    Ansible, configbestanden, algemene tooling
+De overeenkomst: beide scheiden de structuur (template) van de instellingen (values). Daardoor maak je met één template meerdere omgevingen.
+
+
+# RBAC
