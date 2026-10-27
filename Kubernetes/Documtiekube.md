@@ -1464,4 +1464,13 @@ In de template gebruik ik:
 
 ## Keuze 5: Role Based Access Control (RBAC)
 
-*Wordt aangevuld.*
+Hoe het werkt
+Kubernetes heeft geen eigen gebruikersaccounts. Een "user" is een certificaat dat ondertekend is door de CA van het cluster. De naam van de gebruiker staat in het certificaat, in het veld CN. RBAC koppelt die naam vervolgens aan een rol.
+
+User	Rol	Binding
+admin	ingebouwde cluster-admin	ClusterRoleBinding
+developer	eigen ClusterRole developer: aanmaken, lezen en verwijderen, maar geen RBAC	ClusterRoleBinding
+viewer	ingebouwde view: alleen lezen, en ook geen Secrets	ClusterRoleBinding
+
+
+
