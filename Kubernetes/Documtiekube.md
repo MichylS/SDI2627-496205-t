@@ -24,6 +24,8 @@
   - [Voorbereiding](#voorbereiding)
   - [Keuze 1A: Helm chart](#keuze-1a-helm-chart)
   - [Keuze 1B: Jinja templating](#keuze-1b-jinja-templating)
+  - [Keuze 2: GitOps met ArgoCD](#keuze-2-gitops-met-argocd)
+  - [Keuze 3: NetworkPolicies](#keuze-3-networkpolicies)
   - [Keuze 5: Role Based Access Control (RBAC)](#keuze-5-role-based-access-control-rbac)
 
 ---
@@ -232,6 +234,8 @@ Flannel zorgt ervoor dat Pods op verschillende nodes met elkaar kunnen communice
 ```bash
 kubectl apply -f https://github.com/flannel-io/flannel/releases/latest/download/kube-flannel.yml
 ```
+
+> Later vervangen door **Canal** (Flannel + Calico), omdat Flannel zelf geen NetworkPolicies uitvoert. Zie [Keuze 3: NetworkPolicies](#keuze-3-networkpolicies).
 
 ## Worker-nodes toevoegen
 
@@ -717,8 +721,80 @@ kubectl create secret generic mariadb-secret \
 Deployment-bestand (`~/kube/mariadb-deployment.yaml`):
 
 ```yaml
-# TODO: inhoud plakken uit: cat ~/kube/mariadb-deployment.yaml
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: mariadb
+  namespace: database
+spec:
+  replicas: 1
+  # Eerst de oude pod stoppen, dan pas de nieuwe starten (zie "Probleem en oplossing" hieronder)
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: mariadb
+  template:
+    metadata:
+      labels:
+        app: mariadb
+    spec:
+      containers:
+        - name: mariadb
+          image: mariadb:11.4
+          ports:
+            - containerPort: 3306
+          env:
+            # Root-wachtwoord uit de Secret, niet hardcoded in dit bestand
+            - name: MARIADB_ROOT_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: mariadb-secret
+                  key: MARIADB_ROOT_PASSWORD
+          volumeMounts:
+            # Databasebestanden op de PVC, zodat ze een herstart overleven
+            - name: database-storage
+              mountPath: /var/lib/mysql
+          # Pod krijgt pas verkeer als MariaDB echt antwoordt
+          readinessProbe:
+            exec:
+              command:
+                - sh
+                - -c
+                - mariadb-admin ping -h 127.0.0.1 --silent
+            initialDelaySeconds: 10
+            periodSeconds: 5
+      volumes:
+        - name: database-storage
+          persistentVolumeClaim:
+            claimName: mariadb-pvc
 ```
+
+```bash
+kubectl apply -f mariadb-deployment.yaml
+```
+
+**Wat gebeurt hier?**
+
+- Het root-wachtwoord komt uit de Secret `mariadb-secret` via `secretKeyRef`.
+- `/var/lib/mysql` (waar MariaDB zijn data opslaat) staat op de PVC `mariadb-pvc`.
+- De `readinessProbe` zorgt dat de Service pas verkeer naar de pod stuurt als MariaDB echt klaar is.
+
+> **Probleem en oplossing (later ontdekt):** bij een `kubectl rollout restart` startte Kubernetes een nieuwe MariaDB-pod terwijl de oude nog draaide (standaardstrategie `RollingUpdate`). Beide gebruiken dezelfde PVC (ReadWriteOnce), en MariaDB zet een lock op zijn databestanden. De nieuwe pod kwam daardoor in `CrashLoopBackOff`, en de oude werd pas gestopt als de nieuwe draaide: ze wachtten op elkaar.
+>
+> Oplossing: strategie `Recreate`, waarbij eerst de oude pod stopt en daarna pas de nieuwe start. De data staat op de PVC en blijft behouden.
+>
+> ```bash
+> kubectl patch deployment mariadb -n database --type=merge \
+>   -p '{"spec":{"strategy":{"type":"Recreate","rollingUpdate":null}}}'
+> ```
+>
+> In `mariadb-deployment.yaml` toegevoegd onder `replicas: 1`:
+>
+> ```yaml
+>   strategy:
+>     type: Recreate
+> ```
 
 Interne Service:
 
@@ -1462,15 +1538,876 @@ In de template gebruik ik:
 
 ---
 
+## Keuze 2: GitOps met ArgoCD
+
+**Doel:** ArgoCD installeren en gebruiken voor GitOps: het cluster wordt automatisch gelijk gehouden aan wat in een Git-repo staat.
+
+**Opdracht:**
+
+- **Laat zien:** screenshot van de ArgoCD UI met sync-status + de repo-structuur in Git.
+- **Documenteer:** Hoe Git de single source of truth is.
+
+### Opzet
+
+ArgoCD rolt een Helm chart (zelfde opzet als [Keuze 1A](#keuze-1a-helm-chart)) uit vanuit een aparte, **publieke** Git-repo: <https://github.com/MichylS/k8s-gitops>. De schoolrepo is privé; met een aparte publieke repo heeft ArgoCD geen token nodig om de bestanden te lezen.
+
+```text
+Git-repo (k8s-gitops)  →  ArgoCD (namespace argocd)  →  cluster (namespace gitops)
+   values.yaml wijzigen       ziet nieuwe commit            pods worden aangepast
+```
+
+### ArgoCD installeren
+
+```bash
+# Eigen namespace voor ArgoCD
+kubectl create namespace argocd
+
+# Officiële installatie; --server-side omdat de CRD's te groot zijn voor een gewone apply
+kubectl apply -n argocd --server-side --force-conflicts \
+  -f https://raw.githubusercontent.com/argoproj/argo-cd/stable/manifests/install.yaml
+
+# Dex (SSO-login) en notifications zijn niet nodig: uitzetten scheelt RAM op de kleine workers
+kubectl scale deployment argocd-dex-server argocd-notifications-controller -n argocd --replicas=0
+
+kubectl get pods -n argocd
+```
+
+```text
+NAME                                                READY   STATUS    RESTARTS   AGE
+argocd-application-controller-0                     1/1     Running   0          12m
+argocd-applicationset-controller-58bb5c7479-g492f   1/1     Running   0          12m
+argocd-redis-869b85489d-q6fwm                       1/1     Running   0          12m
+argocd-repo-server-5bf66565cd-j5892                 1/1     Running   0          12m
+argocd-server-7474bb8f76-pglw2                      1/1     Running   0          12m
+```
+
+| Component                  | Taak                                                           |
+|----------------------------|----------------------------------------------------------------|
+| `argocd-server`            | Web-UI en API                                                  |
+| `argocd-repo-server`       | Haalt de Git-repo op en rendert de Helm chart naar YAML        |
+| `argocd-application-controller` | Vergelijkt Git met het cluster en voert de sync uit       |
+| `argocd-redis`             | Cache                                                          |
+| `argocd-applicationset-controller` | Genereert Applications uit templates (hier niet gebruikt) |
+
+> **Probleem en oplossing:** bij het plakken van het installatieblok werd de output afgebroken, waardoor niet alle onderdelen zeker geïnstalleerd waren. De `apply` is idempotent: opnieuw uitvoeren maakt alleen ontbrekende onderdelen aan.
+
+UI bereikbaar maken via een NodePort en het admin-wachtwoord opvragen:
+
+```bash
+kubectl patch svc argocd-server -n argocd -p '{"spec":{"type":"NodePort"}}'
+kubectl get svc argocd-server -n argocd
+kubectl -n argocd get secret argocd-initial-admin-secret -o jsonpath="{.data.password}" | base64 -d; echo
+```
+
+```text
+NAME            TYPE       CLUSTER-IP     EXTERNAL-IP   PORT(S)                      AGE
+argocd-server   NodePort   10.98.140.78   <none>        80:32079/TCP,443:31055/TCP   5m3s
+<wachtwoord>
+```
+
+De UI is bereikbaar op `https://10.24.20.51:31055` (gebruiker `admin`, zelfondertekend certificaat).
+
+### Repo-structuur in Git
+
+```text
+k8s-gitops/
+├── README.md
+├── apps/
+│   └── nginx-gitops/           ← Helm chart die ArgoCD uitrolt
+│       ├── Chart.yaml
+│       ├── values.yaml         ← hier pas je de app aan (replicas, tekst, poort)
+│       └── templates/
+│           ├── configmap.yaml
+│           ├── deployment.yaml
+│           └── service.yaml
+└── argocd/
+    └── nginx-gitops-app.yaml   ← ArgoCD Application: koppelt apps/nginx-gitops aan namespace gitops
+```
+
+#### values.yaml
+
+```yaml
+# Pas deze waarden aan in Git; ArgoCD zet de wijziging automatisch door naar het cluster
+
+# Aantal NGINX-pods
+replicaCount: 1
+
+# Welke container-image gebruikt wordt
+image:
+  repository: nginx
+  tag: stable
+
+# Hoe de app van buitenaf bereikbaar is
+service:
+  type: NodePort
+  port: 80
+  nodePort: 30085
+
+# Tekst op de webpagina, zodat je ziet welke versie uit Git draait
+environment: gitops
+message: "Uitgerold door ArgoCD vanuit Git"
+```
+
+#### argocd/nginx-gitops-app.yaml
+
+```yaml
+# ArgoCD Application: koppelt een map in Git aan een namespace in het cluster
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: nginx-gitops
+  namespace: argocd
+spec:
+  project: default
+  # Bron: de Helm chart in deze Git-repo
+  source:
+    repoURL: https://github.com/MichylS/k8s-gitops.git
+    targetRevision: main
+    path: apps/nginx-gitops
+    helm:
+      valueFiles:
+        - values.yaml
+  # Doel: dit cluster, namespace gitops
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: gitops
+  syncPolicy:
+    automated:
+      # Resources die uit Git verdwijnen, worden ook uit het cluster verwijderd
+      prune: true
+      # Handmatige wijzigingen in het cluster worden teruggezet naar wat in Git staat
+      selfHeal: true
+    syncOptions:
+      # Namespace aanmaken als die nog niet bestaat
+      - CreateNamespace=true
+```
+
+### Application toepassen
+
+Dit is de enige handmatige stap; alles daarna komt uit Git:
+
+```bash
+kubectl apply -f https://raw.githubusercontent.com/MichylS/k8s-gitops/main/argocd/nginx-gitops-app.yaml
+kubectl get applications -n argocd
+kubectl get all -n gitops
+```
+
+Direct na het aanmaken is de status nog leeg (ArgoCD moet de repo nog ophalen); enkele seconden later:
+
+```text
+NAME           SYNC STATUS   HEALTH STATUS
+nginx-gitops   Synced        Healthy
+
+NAME                                READY   STATUS    RESTARTS   AGE
+pod/nginx-gitops-6b56d64d69-bb5xj   1/1     Running   0          18s
+
+NAME                       TYPE       CLUSTER-IP      EXTERNAL-IP   PORT(S)        AGE
+service/nginx-gitops-svc   NodePort   10.100.57.205   <none>        80:30085/TCP   18s
+
+NAME                           READY   UP-TO-DATE   AVAILABLE   AGE
+deployment.apps/nginx-gitops   1/1     1            1           18s
+```
+
+```text
+$ curl http://10.24.20.51:30085
+<h1>Uitgerold door ArgoCD vanuit Git</h1>
+<p>Omgeving: gitops</p>
+<p>Release: nginx-gitops | Replicas: 1</p>
+```
+
+### Te laten zien
+
+#### ArgoCD UI met sync-status
+
+De app `nginx-gitops` is **Healthy** en **Synced**: het cluster is gelijk aan `main` in de Git-repo (path `apps/nginx-gitops`, namespace `gitops`).
+
+![ArgoCD UI: nginx-gitops Synced en Healthy](image-8.png)
+
+#### Demo 1: wijziging in Git → cluster volgt automatisch
+
+In de lokale clone van `k8s-gitops` op de laptop:
+
+```bash
+# values.yaml aanpassen: 2 replicas en nieuwe tekst
+# replicaCount: 2
+# message: "Versie 2 - aangepast via Git"
+git add apps/nginx-gitops/values.yaml
+git commit -m "nginx-gitops: 2 replicas en nieuwe tekst"
+git push
+```
+
+ArgoCD controleert de repo standaard elke ~3 minuten (of direct via **Refresh** in de UI). Daarna:
+
+```bash
+kubectl get pods -n gitops
+curl http://10.24.20.51:30085
+```
+
+```text
+$ kubectl get pods -n gitops
+NAME                            READY   STATUS    RESTARTS   AGE
+nginx-gitops-59cc49c4bc-8pgbj   1/1     Running   0          12s
+nginx-gitops-59cc49c4bc-k5wdw   1/1     Running   0          10s
+
+$ curl http://10.24.20.51:30085
+<h1>Versie 2 - aangepast via Git</h1>
+<p>Omgeving: gitops</p>
+<p>Release: nginx-gitops | Replicas: 2</p>
+```
+
+Zonder één `kubectl`- of `helm`-commando: alleen een commit in Git, en ArgoCD heeft het cluster aangepast (nieuwe ReplicaSet `59cc49c4bc`, 2 pods, nieuwe tekst).
+
+> **Probleem en oplossing:** de eerste `git push` werd geweigerd (`rejected ... fetch first`), omdat de README op de GitHub-website was aangepast. Opgelost met `git pull` vóór het pushen. Ook hier geldt: Git is de bron, dus de lokale kopie moet eerst bijgewerkt worden.
+
+#### Demo 2: handmatige wijziging → ArgoCD zet het terug (self-heal)
+
+```bash
+# Iemand schaalt met de hand op naar 5 pods, buiten Git om
+kubectl scale deployment nginx-gitops -n gitops --replicas=5
+# Binnen enkele seconden zet ArgoCD het terug naar het aantal uit Git
+kubectl get pods -n gitops -w
+```
+
+Direct na het opschalen ziet ArgoCD dat het cluster afwijkt van Git: de app springt naar **OutOfSync** en start zelf een sync (**Syncing**):
+
+![ArgoCD self-heal: OutOfSync en Syncing](image-9.png)
+
+Een paar seconden later zijn de extra pods weg en is de app weer **Synced / Healthy**:
+
+![ArgoCD weer Synced en Healthy](image-10.png)
+
+```text
+$ kubectl get deployment nginx-gitops -n gitops
+NAME           READY   UP-TO-DATE   AVAILABLE   AGE
+nginx-gitops   2/2     2            2           10m
+
+$ kubectl get applications -n argocd
+NAME           SYNC STATUS   HEALTH STATUS
+nginx-gitops   Synced        Healthy
+```
+
+De handmatige `--replicas=5` is ongedaan gemaakt: het deployment staat weer op de 2 replicas uit `values.yaml`. Een wijziging die niet in Git staat, blijft niet bestaan.
+
+### Documentatie
+
+#### Hoe Git de single source of truth is
+
+- **De gewenste toestand staat alleen in Git.** Hoeveel replicas, welke image, welke tekst: dat staat in `values.yaml` in de repo. Niemand hoeft `kubectl apply` te doen; ArgoCD haalt de repo op en past het cluster aan.
+- **Elke wijziging is een commit.** Wie wat wanneer heeft veranderd, is terug te zien in de Git-geschiedenis. Een fout terugdraaien is een `git revert`, waarna ArgoCD het cluster vanzelf terugzet.
+- **Afwijkingen worden hersteld (self-heal).** Een handmatige wijziging met `kubectl` is "drift": het cluster wijkt af van Git. ArgoCD ziet dat (status `OutOfSync`) en zet het terug. Demo 2 laat dat zien.
+- **Verwijderen gaat ook via Git (prune).** Haal je een resource uit de repo, dan verwijdert ArgoCD hem ook uit het cluster. Zo blijven er geen vergeten resources achter.
+- **Pull in plaats van push.** ArgoCD draait ín het cluster en haalt de wijzigingen zelf op. Er hoeven dus geen cluster-credentials (kubeconfig) in een CI-pipeline of bij ontwikkelaars te staan.
+
+#### Relatie met Helm
+
+ArgoCD gebruikt hier dezelfde soort Helm chart als bij Keuze 1A. Het verschil: bij Keuze 1A installeerde ik de chart met de hand met `helm install`; nu doet ArgoCD dat automatisch bij elke commit. ArgoCD rendert de chart met `helm template` en past de YAML toe, waardoor de release niet in `helm list` verschijnt maar in de ArgoCD UI.
+
+---
+
+## Keuze 3: NetworkPolicies
+
+**Doel:** NetworkPolicies schrijven die voorkomen dat de database-namespace met de webserver-namespace mag communiceren.
+
+**Opdracht:**
+
+- **Laat zien:** YAML van de policy + test met curl/ping van de situatie vóór en na het toepassen van de policy.
+- **Documenteer:** Hoe de policy heeft geholpen bij de security van het cluster.
+
+### Voorbereiding: van Flannel naar Canal
+
+Flannel regelt alleen het pod-netwerk en **voert NetworkPolicies niet uit**: je kunt ze aanmaken, maar ze doen niets. Daarom is Flannel vervangen door **Canal**:
+
+| Onderdeel         | Taak                                                                  |
+|-------------------|-----------------------------------------------------------------------|
+| **Flannel**       | Pod-netwerk tussen de nodes (zoals voorheen, zelfde `10.244.0.0/16`)   |
+| **Calico (Felix)**| Voert NetworkPolicies uit met iptables-regels op elke node            |
+
+Voordeel: het netwerk blijft hetzelfde (geen herinstallatie van het cluster nodig), en het is lichter dan volledig Calico.
+
+```bash
+mkdir -p ~/netpol && cd ~/netpol
+
+# Nieuwste Calico-versie opzoeken (hier: v3.33.0)
+curl -s https://api.github.com/repos/projectcalico/calico/releases/latest | grep '"tag_name"'
+CALICO_VERSION=v3.33.0
+
+# Canal-manifest downloaden en controleren dat het pod-netwerk overeenkomt
+curl -fsSLO https://raw.githubusercontent.com/projectcalico/calico/${CALICO_VERSION}/manifests/canal.yaml
+grep -n '"Network"' canal.yaml
+```
+
+```text
+100:      "Network": "10.244.0.0/16",
+```
+
+```bash
+# Oude Flannel verwijderen (canal.yaml bevat zelf al Flannel)
+kubectl delete -f https://github.com/flannel-io/flannel/releases/latest/download/kube-flannel.yml
+
+# Canal installeren
+kubectl apply -f canal.yaml
+kubectl get pods -n kube-system -l k8s-app=canal -o wide -w
+```
+
+```text
+canal-7d9jl   2/2     Running   0   56s   10.24.20.52   k8s-worker1
+canal-5xn5s   2/2     Running   0   64s   10.24.20.53   k8s-worker2
+canal-nkhcx   2/2     Running   0   65s   10.24.20.51   k8s-control
+```
+
+Op alle drie de VM's de oude Flannel-CNI-config verwijderd (de map is alleen voor root leesbaar):
+
+```bash
+sudo rm -f /etc/cni/net.d/10-flannel.conflist
+sudo ls /etc/cni/net.d/
+```
+
+```text
+10-canal.conflist  calico-kubeconfig
+```
+
+Daarna alle deployments herstart, zodat de pods hun netwerk via Canal krijgen:
+
+```bash
+kubectl rollout restart deployment -n web
+kubectl rollout restart deployment -n database
+kubectl rollout restart deployment -n kube-system coredns
+kubectl rollout restart deployment -n helm-dev
+kubectl rollout restart deployment -n helm-prod
+kubectl rollout restart deployment -n jinja-dev
+kubectl rollout restart deployment -n jinja-prod
+kubectl rollout restart deployment -n local-path-storage
+```
+
+> Hierbij kwam het MariaDB-lockprobleem aan het licht (zie [Stap 5](#stap-5-database--adminer-in-aparte-namespace)): opgelost met de strategie `Recreate`.
+
+### Het ontwerp
+
+| Policy                        | Namespace | Type    | Wat het doet                                                        |
+|-------------------------------|-----------|---------|---------------------------------------------------------------------|
+| `deny-egress-to-database`     | web       | Egress  | Pods in `web` mogen niets in `database` bereiken; al het andere wel |
+| `deny-egress-to-web`          | database  | Egress  | Pods in `database` mogen niets in `web` bereiken; al het andere wel |
+| `mariadb-allow-adminer-only`  | database  | Ingress | MariaDB accepteert alleen Adminer op poort 3306                     |
+
+**Waarom egress voor de eerste twee?** NodePort-verkeer van buitenaf (laptop → nginx, laptop → Adminer) komt binnen via het IP van een node. Een ingress-policy op de hele namespace kan dat per ongeluk blokkeren. Met egress-policies blijven nginx en Adminer bereikbaar, terwijl de twee namespaces elkaar in beide richtingen niet kunnen bereiken.
+
+### De policies
+
+#### web-deny-egress-to-database.yaml
+
+```yaml
+# Pods in web mogen niets in de database-namespace bereiken; al het andere mag wel
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: deny-egress-to-database
+  namespace: web
+spec:
+  # Lege podSelector = geldt voor alle pods in deze namespace
+  podSelector: {}
+  policyTypes:
+    - Egress
+  egress:
+    - to:
+        # Pods in elke namespace behalve database (kube-system blijft bereikbaar voor DNS)
+        - namespaceSelector:
+            matchExpressions:
+              - key: kubernetes.io/metadata.name
+                operator: NotIn
+                values: ["database"]
+        # Alles buiten het pod-netwerk (nodes, API-server, internet)
+        - ipBlock:
+            cidr: 0.0.0.0/0
+            except:
+              - 10.244.0.0/16
+```
+
+#### database-deny-egress-to-web.yaml
+
+```yaml
+# Pods in database mogen niets in de web-namespace bereiken; al het andere mag wel
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: deny-egress-to-web
+  namespace: database
+spec:
+  podSelector: {}
+  policyTypes:
+    - Egress
+  egress:
+    - to:
+        # Pods in elke namespace behalve web
+        - namespaceSelector:
+            matchExpressions:
+              - key: kubernetes.io/metadata.name
+                operator: NotIn
+                values: ["web"]
+        # Alles buiten het pod-netwerk
+        - ipBlock:
+            cidr: 0.0.0.0/0
+            except:
+              - 10.244.0.0/16
+```
+
+#### mariadb-allow-adminer-only.yaml
+
+```yaml
+# MariaDB accepteert alleen verkeer van Adminer op poort 3306, de rest wordt geweigerd
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: mariadb-allow-adminer-only
+  namespace: database
+spec:
+  # Geldt alleen voor de MariaDB-pod
+  podSelector:
+    matchLabels:
+      app: mariadb
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        # Alleen pods met label app=adminer in dezelfde namespace
+        - podSelector:
+            matchLabels:
+              app: adminer
+      ports:
+        - protocol: TCP
+          port: 3306
+```
+
+### Te laten zien
+
+#### Vóór de policy
+
+De database-namespace kan de webserver gewoon bereiken:
+
+```text
+$ kubectl run nettest -n database --rm -i --restart=Never --image=busybox:1.36 -- wget -qO- -T 3 http://apache-service.web.svc.cluster.local
+Apache server: apache-7677d497b9-rbss6
+```
+
+En de web-namespace kan de database bereiken. MariaDB stuurt direct zijn begroeting met versienummer:
+
+```bash
+# sleep 2 | nc: houdt de verbinding open zodat de begroeting binnenkomt; strings filtert binaire tekens weg
+kubectl run nettest -n web --rm -i --restart=Never --image=busybox:1.36 -- sh -c 'sleep 2; sleep 2 | nc -w 3 mariadb-service.database.svc.cluster.local 3306 | strings'
+kubectl run nettest -n web --rm -i --restart=Never --image=busybox:1.36 -- sh -c 'sleep 2; wget -T 3 -qO- http://mariadb-service.database.svc.cluster.local:3306; echo exit=$?'
+```
+
+```text
+11.4.13-MariaDB-ubu2404
+6X:V%PGS
+IUQuz&K&zX)a
+mysql_native_password
+
+wget: error getting response: Connection reset by peer
+exit=1
+```
+
+`Connection reset by peer` betekent dat er wél verbinding was: MariaDB verbrak hem omdat `wget` HTTP spreekt in plaats van het MySQL-protocol. Na de policy wordt dit `download timed out`: er komt dan helemaal geen verbinding meer tot stand.
+
+#### Policies toepassen
+
+```bash
+kubectl apply -f web-deny-egress-to-database.yaml -f database-deny-egress-to-web.yaml -f mariadb-allow-adminer-only.yaml
+kubectl get networkpolicy -A
+```
+
+```text
+networkpolicy.networking.k8s.io/deny-egress-to-database created
+networkpolicy.networking.k8s.io/deny-egress-to-web created
+networkpolicy.networking.k8s.io/mariadb-allow-adminer-only created
+
+NAMESPACE   NAME                         POD-SELECTOR   AGE
+database    deny-egress-to-web           <none>         0s
+database    mariadb-allow-adminer-only   app=mariadb    0s
+web         deny-egress-to-database      <none>         0s
+```
+
+#### Na de policy
+
+```bash
+# database -> web
+kubectl run nettest -n database --rm -i --restart=Never --image=busybox:1.36 -- sh -c 'sleep 2; wget -T 3 -qO- http://apache-service.web.svc.cluster.local; echo exit=$?'
+# web -> database
+kubectl run nettest -n web --rm -i --restart=Never --image=busybox:1.36 -- sh -c 'sleep 2; wget -T 3 -qO- http://mariadb-service.database.svc.cluster.local:3306; echo exit=$?'
+# andere namespace -> MariaDB
+kubectl run nettest -n default --rm -i --restart=Never --image=busybox:1.36 -- sh -c 'sleep 2; wget -T 3 -qO- http://mariadb-service.database.svc.cluster.local:3306; echo exit=$?'
+# andere namespace -> web
+kubectl run nettest -n default --rm -i --restart=Never --image=busybox:1.36 -- sh -c 'sleep 2; wget -T 3 -qO- http://apache-service.web.svc.cluster.local; echo exit=$?'
+```
+
+```text
+# database -> web
+wget: download timed out
+exit=1
+# web -> database
+wget: download timed out
+exit=1
+# andere namespace -> MariaDB
+wget: download timed out
+exit=1
+# andere namespace -> web
+Apache server: apache-7677d497b9-rbss6
+exit=0
+```
+
+De applicatie zelf werkt nog (nginx → Apache binnen `web`, en Adminer → MariaDB binnen `database`):
+
+```text
+$ curl http://10.24.20.51:32759
+Apache server: apache-7677d497b9-rbss6
+```
+
+| Verkeer                    | Vóór | Na                 |
+|----------------------------|------|--------------------|
+| database → web             | ✅   | ⛔ timed out        |
+| web → database             | ✅   | ⛔ timed out        |
+| andere namespace → MariaDB | ✅   | ⛔ timed out        |
+| andere namespace → web     | ✅   | ✅                  |
+| laptop → nginx → Apache    | ✅   | ✅                  |
+| laptop → Adminer → MariaDB | ✅   | ✅                  |
+
+### Documentatie
+
+#### Hoe de policies helpen bij de security van het cluster
+
+- **Standaard mag alles met alles praten.** Zonder NetworkPolicies kan elke pod in het cluster elke andere pod bereiken, ook over namespaces heen. Een namespace is alleen een administratieve scheiding, geen netwerkscheiding. De test vóór de policy laat dat zien: een willekeurige pod in `database` kon de webserver bereiken.
+- **Beperkte schade bij een inbraak (blast radius).** De webserver is het onderdeel dat van buitenaf bereikbaar is en dus het eerst aangevallen wordt. Als een aanvaller een webpod overneemt, kan hij vanuit `web` de database niet meer bereiken. Andersom kan een gecompromitteerde database niets in `web` aanpassen of afluisteren.
+- **Least privilege voor de database.** `mariadb-allow-adminer-only` is een allow-list: alleen Adminer mag op poort 3306 verbinden. Ook pods uit andere namespaces (zoals `default`, `helm-dev`) worden geweigerd. Zodra een NetworkPolicy een pod selecteert, wordt alles geweigerd wat niet expliciet is toegestaan.
+- **Labels en namespaces in plaats van IP-adressen.** Pods krijgen bij elke herstart een nieuw IP. De policies gebruiken labels (`app: adminer`) en namespacenamen, dus ze blijven kloppen na een restart of herschaling.
+- **De rest blijft werken.** DNS (`kube-system`), andere namespaces en verkeer van buitenaf via NodePort zijn niet geraakt. De policy blokkeert precies wat moet, en niet meer.
+
+#### Waarom Canal nodig was
+
+Een NetworkPolicy is alleen een "wens" in de Kubernetes-API. De netwerkplugin moet die wens uitvoeren. Flannel doet dat niet; Calico wel. Canal combineert het bestaande Flannel-netwerk met de policy-engine van Calico, zodat het cluster niet opnieuw opgebouwd hoefde te worden.
+
+---
+
 ## Keuze 5: Role Based Access Control (RBAC)
 
-Hoe het werkt
-Kubernetes heeft geen eigen gebruikersaccounts. Een "user" is een certificaat dat ondertekend is door de CA van het cluster. De naam van de gebruiker staat in het certificaat, in het veld CN. RBAC koppelt die naam vervolgens aan een rol.
+**Doel:** Drie users aanmaken (Admin, Developer, Viewer) met elk hun eigen rechten.
 
-User	Rol	Binding
-admin	ingebouwde cluster-admin	ClusterRoleBinding
-developer	eigen ClusterRole developer: aanmaken, lezen en verwijderen, maar geen RBAC	ClusterRoleBinding
-viewer	ingebouwde view: alleen lezen, en ook geen Secrets	ClusterRoleBinding
+| User      | Mag                                                         | Rol                                | Binding            |
+|-----------|-------------------------------------------------------------|------------------------------------|--------------------|
+| admin     | Alles in het cluster beheren                                | ingebouwde `cluster-admin`         | ClusterRoleBinding |
+| developer | Resources aanmaken, verwijderen en lezen; geen RBAC/users   | eigen ClusterRole `developer`      | ClusterRoleBinding |
+| viewer    | Alleen resources inzien, geen aanpassingen (ook geen Secrets) | ingebouwde `view`                | ClusterRoleBinding |
 
+### Hoe users werken in Kubernetes
 
+Kubernetes heeft geen eigen gebruikersaccounts. Een "user" is een **certificaat dat ondertekend is door de CA van het cluster**. De gebruikersnaam staat in het veld `CN` van het certificaat. RBAC koppelt die naam via een binding aan een rol:
 
+```text
+certificaat (CN=developer)  →  ClusterRoleBinding  →  ClusterRole "developer"  →  toegestane acties
+```
+
+Alle commando's zijn uitgevoerd op k8s-control in de map `~/rbac`.
+
+### Uitvoering
+
+#### Certificaten voor de drie users
+
+```bash
+# Werkmap voor RBAC
+mkdir -p ~/rbac && cd ~/rbac
+
+for u in admin developer viewer; do
+  # Privésleutel per gebruiker
+  openssl genrsa -out $u.key 2048
+  # Certificaataanvraag; CN = gebruikersnaam die Kubernetes ziet
+  openssl req -new -key $u.key -out $u.csr -subj "/CN=$u"
+  # Laat de cluster-CA het certificaat ondertekenen (1 jaar geldig)
+  sudo openssl x509 -req -in $u.csr -CA /etc/kubernetes/pki/ca.crt \
+    -CAkey /etc/kubernetes/pki/ca.key -CAcreateserial -out $u.crt -days 365
+done
+
+# Bestanden terug op naam van de eigen gebruiker zetten
+sudo chown $USER:$USER ~/rbac/*
+```
+
+```text
+Certificate request self-signature ok
+subject=CN = admin
+Certificate request self-signature ok
+subject=CN = developer
+Certificate request self-signature ok
+subject=CN = viewer
+```
+
+#### Een eigen kubeconfig per user
+
+```bash
+for u in admin developer viewer; do
+  # Clustergegevens: API-server adres + CA om de server te vertrouwen
+  kubectl config set-cluster kubernetes --kubeconfig=$u.kubeconfig \
+    --server=https://10.24.20.51:6443 \
+    --certificate-authority=/etc/kubernetes/pki/ca.crt --embed-certs=true
+  # Inloggegevens: certificaat + sleutel van deze user
+  kubectl config set-credentials $u --kubeconfig=$u.kubeconfig \
+    --client-certificate=$u.crt --client-key=$u.key --embed-certs=true
+  # Context koppelt user aan cluster en wordt standaard gebruikt
+  kubectl config set-context $u --kubeconfig=$u.kubeconfig --cluster=kubernetes --user=$u
+  kubectl config use-context $u --kubeconfig=$u.kubeconfig
+done
+```
+
+```text
+admin.crt  admin.kubeconfig  developer.key         viewer.csr
+admin.csr  developer.crt     developer.kubeconfig  viewer.key
+admin.key  developer.csr     viewer.crt            viewer.kubeconfig
+```
+
+De eigen `~/.kube/config` blijft ongemoeid; elke user heeft een eigen kubeconfig-bestand.
+
+#### ClusterRole voor developer
+
+```yaml
+# Developer: resources aanmaken, lezen en verwijderen, maar géén RBAC of users beheren
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: developer
+rules:
+  # Basisresources (pods, services, configs, opslag, namespaces)
+  - apiGroups: [""]
+    resources: ["pods", "pods/log", "pods/exec", "services", "configmaps", "secrets",
+                "persistentvolumeclaims", "namespaces", "endpoints", "events"]
+    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+  # Workloads
+  - apiGroups: ["apps"]
+    resources: ["deployments", "replicasets", "statefulsets", "daemonsets"]
+    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+  - apiGroups: ["batch"]
+    resources: ["jobs", "cronjobs"]
+    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+  # Netwerk
+  - apiGroups: ["networking.k8s.io"]
+    resources: ["ingresses", "networkpolicies"]
+    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+  # Nodes alleen bekijken
+  - apiGroups: [""]
+    resources: ["nodes"]
+    verbs: ["get", "list", "watch"]
+  # Bewust GEEN rbac.authorization.k8s.io en certificates.k8s.io -> geen rollen/users beheren
+```
+
+```bash
+kubectl apply -f developer-clusterrole.yaml
+```
+
+#### Bindings (user koppelen aan rol)
+
+```yaml
+# Admin: ingebouwde cluster-admin, mag alles
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: admin-binding
+subjects:
+  - kind: User
+    name: admin
+    apiGroup: rbac.authorization.k8s.io
+roleRef:
+  kind: ClusterRole
+  name: cluster-admin
+  apiGroup: rbac.authorization.k8s.io
+---
+# Developer: eigen ClusterRole, in alle namespaces
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: developer-binding
+subjects:
+  - kind: User
+    name: developer
+    apiGroup: rbac.authorization.k8s.io
+roleRef:
+  kind: ClusterRole
+  name: developer
+  apiGroup: rbac.authorization.k8s.io
+---
+# Viewer: ingebouwde view, alleen lezen
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: viewer-binding
+subjects:
+  - kind: User
+    name: viewer
+    apiGroup: rbac.authorization.k8s.io
+roleRef:
+  kind: ClusterRole
+  name: view
+  apiGroup: rbac.authorization.k8s.io
+```
+
+```bash
+kubectl apply -f rbac-bindings.yaml
+```
+
+```text
+clusterrole.rbac.authorization.k8s.io/developer created
+clusterrolebinding.rbac.authorization.k8s.io/admin-binding created
+clusterrolebinding.rbac.authorization.k8s.io/developer-binding created
+clusterrolebinding.rbac.authorization.k8s.io/viewer-binding created
+```
+
+### Te laten zien
+
+#### `kubectl get clusterroles` en `kubectl get clusterrolebindings`
+
+```bash
+# De opdracht noemt "clusterbindings"; het echte commando is clusterrolebindings
+kubectl get clusterroles | grep -E "NAME|cluster-admin|developer|^view"
+kubectl get clusterrolebindings | grep -E "NAME|admin-binding|developer-binding|viewer-binding"
+```
+
+```text
+NAME                 CREATED AT
+cluster-admin        2026-10-22T18:24:36Z
+developer            2026-10-26T16:02:32Z
+view                 2026-10-22T18:24:36Z
+
+NAME                ROLE                        AGE
+admin-binding       ClusterRole/cluster-admin   9s
+developer-binding   ClusterRole/developer       9s
+viewer-binding      ClusterRole/view            9s
+```
+
+![Clusterroles en clusterrolebindings](image-7.png)
+
+#### Elke user kan alleen zijn toegewezen rechten uitvoeren
+
+**Admin** mag alles, ook RBAC beheren:
+
+```text
+$ kubectl --kubeconfig=admin.kubeconfig get nodes
+NAME          STATUS   ROLES           AGE     VERSION
+k8s-control   Ready    control-plane   3d21h   v1.36.5
+k8s-worker1   Ready    <none>          3d21h   v1.36.5
+k8s-worker2   Ready    <none>          3d21h   v1.36.5
+
+$ kubectl --kubeconfig=admin.kubeconfig auth can-i create clusterrolebindings
+yes
+```
+
+**Developer** mag aanmaken, lezen en verwijderen:
+
+```text
+$ kubectl --kubeconfig=developer.kubeconfig create namespace rbac-test
+namespace/rbac-test created
+$ kubectl --kubeconfig=developer.kubeconfig create deployment test-app --image=nginx:stable -n rbac-test
+deployment.apps/test-app created
+$ kubectl --kubeconfig=developer.kubeconfig get pods -n rbac-test
+NAME                        READY   STATUS              RESTARTS   AGE
+test-app-55c58459f5-fvsfg   0/1     ContainerCreating   0          0s
+$ kubectl --kubeconfig=developer.kubeconfig delete deployment test-app -n rbac-test
+deployment.apps "test-app" deleted from rbac-test namespace
+```
+
+...maar kan zichzelf geen extra rechten geven:
+
+```text
+$ kubectl --kubeconfig=developer.kubeconfig create clusterrolebinding hack --clusterrole=cluster-admin --user=developer
+error: failed to create clusterrolebinding: clusterrolebindings.rbac.authorization.k8s.io is forbidden: User "developer" cannot create resource "clusterrolebindings" in API group "rbac.authorization.k8s.io" at the cluster scope
+```
+
+**Viewer** mag lezen:
+
+```text
+$ kubectl --kubeconfig=viewer.kubeconfig get pods -n web
+NAME                      READY   STATUS    RESTARTS   AGE
+apache-7966cd85bc-p4zv4   1/1     Running   0          3d20h
+apache-7966cd85bc-sz72t   1/1     Running   0          3d20h
+nginx-6cf7778494-656xd    1/1     Running   0          3d19h
+nginx-6cf7778494-859wv    1/1     Running   0          3d19h
+```
+
+...maar niets verwijderen en geen Secrets inzien:
+
+```text
+$ kubectl --kubeconfig=viewer.kubeconfig delete pod -n web --all
+Error from server (Forbidden): pods "apache-7966cd85bc-p4zv4" is forbidden: User "viewer" cannot delete resource "pods" in API group "" in the namespace "web"
+...
+$ kubectl --kubeconfig=viewer.kubeconfig get secrets -n database
+Error from server (Forbidden): secrets is forbidden: User "viewer" cannot list resource "secrets" in API group "" in the namespace "database"
+```
+
+**Overzicht met `kubectl auth can-i`:**
+
+```bash
+for u in admin developer viewer; do
+  echo "== $u =="
+  echo -n "pods aanmaken:     "; kubectl --kubeconfig=$u.kubeconfig auth can-i create pods -n web
+  echo -n "pods verwijderen:  "; kubectl --kubeconfig=$u.kubeconfig auth can-i delete pods -n web
+  echo -n "rolebinding maken: "; kubectl --kubeconfig=$u.kubeconfig auth can-i create rolebindings -n web
+done
+```
+
+| User      | pods aanmaken | pods verwijderen | rolebinding maken |
+|-----------|---------------|------------------|-------------------|
+| admin     | yes           | yes              | yes               |
+| developer | yes           | yes              | **no**            |
+| viewer    | **no**        | **no**           | **no**            |
+
+Opruimen van de testnamespace (als admin):
+
+```bash
+kubectl delete namespace rbac-test
+```
+
+### Documentatie
+
+#### Role vs. ClusterRole, RoleBinding vs. ClusterRoleBinding
+
+|                    | Geldt voor              | Voorbeeld                                   |
+|--------------------|-------------------------|---------------------------------------------|
+| Role               | één namespace           | rechten binnen alleen `web`                 |
+| ClusterRole        | hele cluster / herbruikbaar | `developer`, `view`, `cluster-admin`    |
+| RoleBinding        | koppelt rol in één namespace | developer alleen in `web`              |
+| ClusterRoleBinding | koppelt rol clusterbreed | developer in alle namespaces               |
+
+Een ClusterRole is een herbruikbare "lijst met rechten". **Waar** die rechten gelden, bepaalt de binding.
+
+#### De Developer toegang geven tot één specifieke namespace
+
+In deze opdracht heeft de developer rechten in alle namespaces (ClusterRoleBinding). Wil je de developer alleen in bijvoorbeeld namespace `web` laten werken, dan vervang je de ClusterRoleBinding door een **RoleBinding in die namespace**, die naar dezelfde ClusterRole verwijst:
+
+```yaml
+# Developer krijgt de rechten uit ClusterRole "developer", maar ALLEEN in namespace web
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: developer-web
+  namespace: web
+subjects:
+  - kind: User
+    name: developer
+    apiGroup: rbac.authorization.k8s.io
+roleRef:
+  kind: ClusterRole
+  name: developer
+  apiGroup: rbac.authorization.k8s.io
+```
+
+```bash
+# Clusterbrede binding weghalen en de namespace-binding toepassen
+kubectl delete clusterrolebinding developer-binding
+kubectl apply -f developer-web-rolebinding.yaml
+
+# Controle: wel in web, niet in database
+kubectl --kubeconfig=developer.kubeconfig auth can-i create deployments -n web       # yes
+kubectl --kubeconfig=developer.kubeconfig auth can-i create deployments -n database  # no
+```
+
+Het voordeel: de rol hoeft maar één keer gedefinieerd te worden. Per team of namespace maak je alleen een RoleBinding. Zo past het **least privilege**-principe: iedereen krijgt alleen de rechten die nodig zijn, op de plek waar ze nodig zijn.
+
+#### Waarom zo ingericht
+
+- **Admin via een ClusterRoleBinding, niet via de groep `system:masters`.** Een certificaat met `O=system:masters` heeft altijd volledige rechten en kan niet via RBAC worden ingetrokken. Een binding kun je gewoon verwijderen.
+- **Developer mag geen RBAC beheren.** Anders kan de developer zichzelf `cluster-admin` geven (privilege escalation). De test met `create clusterrolebinding hack` laat zien dat dit geblokkeerd wordt.
+- **Viewer gebruikt de ingebouwde `view`.** Die laat bewust geen Secrets zien, omdat daar wachtwoorden in staan (zoals `mariadb-secret`).
+- **Kubeconfig-bestanden en sleutels zijn geheim.** Wie `developer.key` heeft, is de developer. Ze horen dus niet in Git.
