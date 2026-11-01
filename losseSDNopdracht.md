@@ -1,1 +1,0 @@
-ip addres van vm is 10.24.20.14
