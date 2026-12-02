@@ -1,0 +1,95 @@
+---
+# Zet de WordPress-containers op de juiste specs en maakt elke site af.
+# Werkt op bestaande en nieuwe containers, heeft geen vault nodig.
+
+- name: Zet de containers op de juiste specs
+  hosts: proxmox[0]
+  gather_facts: false
+
+  vars_files:
+    - vars.yml
+
+  tasks:
+    - name: Stel 1 core en 1 GB geheugen in
+      ansible.builtin.command:
+        cmd: "pct set {{ item.vmid }} --cores 1 --memory 1024"
+      loop: "{{ wordpress_containers }}"
+      loop_control:
+        label: "{{ item.name }}"
+      changed_when: true
+
+    # Leest de huidige net0, zodat het MAC-adres gelijk blijft
+    - name: Beperk het netwerk tot 50 Mbps
+      ansible.builtin.shell:
+        cmd: |
+          net0=$(pct config {{ item.vmid }} | sed -n 's/^net0: //p')
+          case "$net0" in
+            *rate=6.25*) echo ongewijzigd ;;
+            *) pct set {{ item.vmid }} --net0 "$net0,rate=6.25" ;;
+          esac
+        executable: /bin/bash
+      loop: "{{ wordpress_containers }}"
+      loop_control:
+        label: "{{ item.name }}"
+      register: rate_result
+      changed_when: "'ongewijzigd' not in rate_result.stdout"
+
+    # Disks kunnen alleen groeien, dus dit doet niets als de disk al 30G is
+    - name: Vergroot de disk naar 30 GB
+      ansible.builtin.shell:
+        cmd: "pct config {{ item.vmid }} | grep -q 'size=30G' || pct resize {{ item.vmid }} rootfs 30G"
+      loop: "{{ wordpress_containers }}"
+      loop_control:
+        label: "{{ item.name }}"
+      changed_when: true
+
+- name: Maak WordPress af op elke container
+  hosts: wordpress_containers
+  gather_facts: false
+
+  vars_files:
+    - vars.yml
+
+  vars:
+    wordpress_admin_user: wpadmin
+    # Maakt per site een willekeurig wachtwoord aan en bewaart dat op de Ansible-server
+    wordpress_admin_password: "{{ lookup('ansible.builtin.password', '/root/.wordpress-admin/' ~ inventory_hostname ~ ' chars=ascii_letters,digits length=24') }}"
+
+  tasks:
+    # 644 op een map betekent dat Nginx er niet in mag: dat gaf de 403
+    - name: Herstel de rechten van de WordPress-mappen
+      ansible.builtin.command:
+        cmd: "find {{ wordpress_web_root }} -type d -exec chmod 0755 {} +"
+      changed_when: false
+
+    - name: Herstel de rechten van de WordPress-bestanden
+      ansible.builtin.command:
+        cmd: "find {{ wordpress_web_root }} -type f ! -name wp-config.php -exec chmod 0644 {} +"
+      changed_when: false
+
+    - name: Installeer de wp-cli
+      ansible.builtin.get_url:
+        url: https://raw.githubusercontent.com/wp-cli/builds/gh-pages/phar/wp-cli.phar
+        dest: /usr/local/bin/wp
+        mode: "0755"
+
+    - name: Controleer of WordPress al is geinstalleerd
+      ansible.builtin.command:
+        cmd: "wp core is-installed --allow-root --path={{ wordpress_web_root }}"
+      register: wp_installed
+      changed_when: false
+      failed_when: false
+
+    # Vervangt de installatiewizard in de browser
+    - name: Installeer WordPress
+      ansible.builtin.command:
+        cmd: >-
+          wp core install --allow-root --skip-email
+          --path={{ wordpress_web_root }}
+          --url=http://{{ ansible_host }}
+          --title={{ inventory_hostname }}
+          --admin_user={{ wordpress_admin_user }}
+          --admin_password={{ wordpress_admin_password }}
+          --admin_email=beheer@example.com
+      when: wp_installed.rc != 0
+      no_log: true

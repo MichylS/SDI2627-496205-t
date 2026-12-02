@@ -1,0 +1,22 @@
+---
+# Instellingen van de Twenty CRM-VM's, gedeeld door de playbooks.
+
+twenty_image_url: "https://cloud.debian.org/images/cloud/trixie/latest/debian-13-genericcloud-amd64.qcow2"
+twenty_image_path: "/var/lib/vz/template/iso/debian-13-genericcloud-amd64.qcow2"
+
+# preferred = voorkeursvolgorde van nodes bij HA, per VM een andere eerste keus
+twenty_vms:
+  - vmid: 130
+    name: twenty-crm-1
+    ip: 10.24.20.30
+    preferred: "S1:3,S2:2,S3:1"
+
+  - vmid: 131
+    name: twenty-crm-2
+    ip: 10.24.20.31
+    preferred: "S2:3,S3:2,S1:1"
+
+  - vmid: 132
+    name: twenty-crm-3
+    ip: 10.24.20.32
+    preferred: "S3:3,S1:2,S2:1"

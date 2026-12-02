@@ -1,0 +1,44 @@
+---
+# Maakt de CRM-VM's hoog beschikbaar en verspreidt ze over de nodes.
+# Bewust node-affinity met prioriteiten en geen strikte anti-affinity: bij 3 VM's
+# op 2 nodes zou een strikte regel een VM laten stilstaan.
+
+- name: Zet de CRM-VM's onder HA
+  hosts: proxmox[0]
+  gather_facts: false
+
+  vars_files:
+    - twenty-vars.yml
+
+  tasks:
+    - name: Haal de huidige HA-configuratie op
+      ansible.builtin.command:
+        cmd: ha-manager config
+      register: ha_config
+      changed_when: false
+
+    - name: Voeg de VM's toe aan HA
+      ansible.builtin.command:
+        cmd: "ha-manager add vm:{{ item.vmid }} --state started"
+      loop: "{{ twenty_vms }}"
+      loop_control:
+        label: "{{ item.name }}"
+      when: ("vm:" ~ item.vmid) not in ha_config.stdout
+
+    - name: Haal de huidige HA-regels op
+      ansible.builtin.command:
+        cmd: ha-manager rules config
+      register: ha_rules
+      changed_when: false
+
+    # Elke VM krijgt een andere eerste keus, HA verplaatst ze daar zelf heen
+    - name: Stel per VM de voorkeursvolgorde van nodes in
+      ansible.builtin.command:
+        cmd: >-
+          ha-manager rules add node-affinity {{ item.name }}
+          --resources vm:{{ item.vmid }}
+          --nodes "{{ item.preferred }}"
+      loop: "{{ twenty_vms }}"
+      loop_control:
+        label: "{{ item.name }}"
+      when: item.name not in ha_rules.stdout

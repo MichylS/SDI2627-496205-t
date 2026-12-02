@@ -2063,12 +2063,12 @@ Apache server: apache-7677d497b9-rbss6
 
 | Verkeer                    | Vóór | Na                 |
 |----------------------------|------|--------------------|
-| database → web             | ✅   | ⛔ timed out        |
-| web → database             | ✅   | ⛔ timed out        |
-| andere namespace → MariaDB | ✅   | ⛔ timed out        |
-| andere namespace → web     | ✅   | ✅                  |
-| laptop → nginx → Apache    | ✅   | ✅                  |
-| laptop → Adminer → MariaDB | ✅   | ✅                  |
+| database → web             | V   |  timed out        |
+| web → database             | V   |  timed out        |
+| andere namespace → MariaDB | V   |  timed out        |
+| andere namespace → web     | V   |  V                  |
+| laptop → nginx → Apache    | V   |  V                  |
+| laptop → Adminer → MariaDB | V   |  V                  |
 
 ### Documentatie
 

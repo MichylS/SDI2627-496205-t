@@ -1,0 +1,82 @@
+---
+# Zet Node Exporter op alle guests en meldt ze aan bij Prometheus.
+# Wordt aan het eind van wordpress.yml en twenty-crm.yml aangeroepen,
+# en kan ook los draaien: ansible-playbook -i inventory.ini monitoring-agents.yml
+#
+# Nieuwe machine monitoren = machine toevoegen aan een groep onder [guests:children].
+
+- name: Installeer Node Exporter op alle guests
+  hosts: "{{ monitor_hosts | default('guests') }}"  # Vanuit wordpress.yml alleen de sites, los draaien = alle guests
+  gather_facts: false
+  become: true
+
+  tasks:
+    # Nieuwe machines zijn net gestart, dus wacht tot Ansible erop kan
+    - name: Wacht tot de machine bereikbaar is
+      ansible.builtin.wait_for_connection:
+        timeout: 300
+
+    # lock_timeout wacht op cloud-init, dat tijdens de eerste boot ook apt gebruikt
+    - name: Installeer Node Exporter
+      ansible.builtin.apt:
+        name: prometheus-node-exporter
+        state: present
+        update_cache: true
+        lock_timeout: 300
+
+    # Start de exporter meteen en bij elke boot
+    - name: Start Node Exporter bij boot
+      ansible.builtin.service:
+        name: prometheus-node-exporter
+        state: started
+        enabled: true
+      ignore_errors: "{{ ansible_check_mode }}"  # In --check is het pakket nog niet echt geinstalleerd
+
+- name: Meld alle guests aan bij Prometheus
+  hosts: monitoring
+  gather_facts: false
+
+  vars:
+    prometheus_config: /etc/prometheus/prometheus.yml
+    prometheus_targets_dir: /etc/prometheus/targets
+    # Prometheus-job die alle targetbestanden uit de map leest
+    prometheus_guest_job: |-
+      - job_name: "guests"
+        file_sd_configs:
+          - files:
+              - "{{ prometheus_targets_dir }}/*.yml"
+
+  tasks:
+    - name: Maak de map voor targets
+      ansible.builtin.file:
+        path: "{{ prometheus_targets_dir }}"
+        state: directory
+        mode: "0755"
+
+    # Prometheus ziet wijzigingen in dit bestand vanzelf, zonder herstart
+    - name: Schrijf alle guests naar het targetbestand
+      ansible.builtin.copy:
+        dest: "{{ prometheus_targets_dir }}/guests.yml"
+        mode: "0644"
+        content: |
+          {% for host in groups['guests'] | sort %}
+          - targets:
+              - "{{ hostvars[host].ansible_host }}:9100"
+            labels:
+              machine: "{{ host }}"
+          {% endfor %}
+
+    # indent(2) houdt de job gelijk met de bestaande jobs, anders is de YAML ongeldig
+    - name: Voeg de guests-job toe aan Prometheus
+      ansible.builtin.blockinfile:
+        path: "{{ prometheus_config }}"
+        marker: "# {mark} ANSIBLE GUESTS"
+        block: "{{ prometheus_guest_job | indent(2, first=True) }}"
+        validate: "promtool check config %s"
+      notify: Herstart Prometheus
+
+  handlers:
+    - name: Herstart Prometheus
+      ansible.builtin.service:
+        name: prometheus
+        state: restarted

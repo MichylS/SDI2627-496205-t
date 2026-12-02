@@ -1,0 +1,153 @@
+---
+# Maakt één monitorbare LXC aan en registreert deze bij Prometheus.
+
+- name: Maak de LXC aan op Proxmox
+  hosts: proxmox
+  gather_facts: false
+
+  vars_files:
+    - vault.yml
+
+  vars:
+    monitor_container:
+      vmid: 222
+      name: vm-monitor
+      ip: 10.24.20.222
+
+  tasks:
+    - name: Controleer of de Ansible public key bestaat
+      ansible.builtin.stat:
+        path: /root/.ssh/Ansible_VM.pub
+      register: ansible_public_key
+      delegate_to: localhost
+      run_once: true
+
+    - name: Stop als de Ansible public key ontbreekt
+      ansible.builtin.fail:
+        msg: "De public key /root/.ssh/Ansible_VM.pub ontbreekt op de Ansible-server."
+      when: not ansible_public_key.stat.exists
+      delegate_to: localhost
+      run_once: true
+
+    - name: Maak de LXC aan
+      community.proxmox.proxmox:
+        api_host: "{{ ansible_host }}"
+        validate_certs: false
+        api_user: "root@pam"
+        api_token_id: "{{ vault_proxmox_token_id }}"
+        api_token_secret: "{{ vault_proxmox_token_secret }}"
+        node: "S1"
+        vmid: "{{ monitor_container.vmid }}"
+        hostname: "{{ monitor_container.name }}"
+        ostemplate: "local:vztmpl/debian-13-standard_13.6-1_amd64.tar.zst"
+        cores: 2
+        memory: 1024
+        disk: "Vmpool:8"
+        password: "WijzigDitContainerWachtwoord!"
+        unprivileged: true
+        features:
+          - nesting=1
+        netif:
+          net0: "name=eth0,bridge=vmbr0,ip={{ monitor_container.ip }}/24,gw=10.24.20.1,firewall=1"
+        pubkey: "{{ lookup('file', '/root/.ssh/Ansible_VM.pub') }}"
+        state: present
+
+    - name: Start de monitoring-LXC
+      community.proxmox.proxmox:
+        api_host: "{{ ansible_host }}"
+        validate_certs: false
+        api_user: "root@pam"
+        api_token_id: "{{ vault_proxmox_token_id }}"
+        api_token_secret: "{{ vault_proxmox_token_secret }}"
+        node: "S1"
+        vmid: "{{ monitor_container.vmid }}"
+        hostname: "{{ monitor_container.name }}"
+        state: started
+        timeout: 300
+
+    - name: Wacht totdat SSH op de monitoring-LXC actief is
+      ansible.builtin.wait_for:
+        host: "{{ monitor_container.ip }}"
+        port: 22
+        state: started
+        timeout: 180
+
+    - name: Verwijder oude hostkey van de monitoring-LXC
+      ansible.builtin.command:
+        cmd: "ssh-keygen -f /root/.ssh/known_hosts -R {{ monitor_container.ip }}"
+      delegate_to: localhost
+      changed_when: false
+      failed_when: false
+
+    - name: Voeg de nieuwe hostkey van de monitoring-LXC toe
+      ansible.builtin.known_hosts:
+        name: "{{ monitor_container.ip }}"
+        key: "{{ lookup('pipe', 'ssh-keyscan -T 10 -H ' ~ monitor_container.ip) }}"
+        path: /root/.ssh/known_hosts
+        state: present
+      delegate_to: localhost
+
+    - name: Voeg monitoring-LXC toe aan de huidige Ansible-run
+      ansible.builtin.add_host:
+        name: "{{ monitor_container.name }}"
+        groups:
+          - monitor_container
+        ansible_host: "{{ monitor_container.ip }}"
+        ansible_user: root
+        ansible_ssh_private_key_file: /root/.ssh/Ansible_VM
+
+- name: Installeer Node Exporter op de monitoring-LXC
+  hosts: monitor_container
+  become: true
+  gather_facts: true
+
+  tasks:
+    - name: Installeer Node Exporter
+      ansible.builtin.apt:
+        name: prometheus-node-exporter
+        state: present
+        update_cache: true
+
+    - name: Start Node Exporter bij boot
+      ansible.builtin.service:
+        name: prometheus-node-exporter
+        state: started
+        enabled: true
+
+- name: Configureer Prometheus op de Grafana-server
+  hosts: monitoring
+  become: true
+  gather_facts: false
+
+  vars:
+    prometheus_config: /etc/prometheus/prometheus.yml
+
+  tasks:
+    - name: Controleer of de Prometheus-configuratie bestaat
+      ansible.builtin.stat:
+        path: "{{ prometheus_config }}"
+      register: prometheus_config_file
+
+    - name: Stop als de Prometheus-configuratie ontbreekt
+      ansible.builtin.fail:
+        msg: "{{ prometheus_config }} bestaat niet op de Grafana-server."
+      when: not prometheus_config_file.stat.exists
+
+    - name: Registreer de monitoring-LXC als Prometheus-target
+      ansible.builtin.blockinfile:
+        path: "{{ prometheus_config }}"
+        marker: "# {mark} ANSIBLE VM MONITOR"
+        insertafter: '^scrape_configs:\s*$'
+        block: |
+          - job_name: "vm-monitor"
+            static_configs:
+              - targets:
+                  - "10.24.20.222:9100"
+        validate: "promtool check config %s"
+      notify: Restart Prometheus
+
+  handlers:
+    - name: Restart Prometheus
+      ansible.builtin.service:
+        name: prometheus
+        state: restarted

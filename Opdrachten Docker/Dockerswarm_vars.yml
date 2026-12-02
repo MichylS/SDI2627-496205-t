@@ -16,6 +16,9 @@ swarms:
       name: docker-s2
       ip: 10.24.20.71
     workers:
+      # Extra worker voor swarm s2
+      - name: docker-s2a
+        ip: 10.24.20.75
       - name: docker-s2b
         ip: 10.24.20.76
 
@@ -24,6 +27,9 @@ swarms:
       name: docker-s3
       ip: 10.24.20.72
     workers:
+      # Extra worker voor swarm s3
+      - name: docker-s3a
+        ip: 10.24.20.77
       - name: docker-s3b
         ip: 10.24.20.78
 

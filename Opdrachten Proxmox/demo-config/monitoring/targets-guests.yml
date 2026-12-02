@@ -1,0 +1,76 @@
+- targets:
+    - "10.24.20.5:9100"
+  labels:
+    machine: "ansible-vm"
+- targets:
+    - "10.24.20.70:9100"
+  labels:
+    machine: "docker-s1"
+- targets:
+    - "10.24.20.73:9100"
+  labels:
+    machine: "docker-s1a"
+- targets:
+    - "10.24.20.74:9100"
+  labels:
+    machine: "docker-s1b"
+- targets:
+    - "10.24.20.71:9100"
+  labels:
+    machine: "docker-s2"
+- targets:
+    - "10.24.20.75:9100"
+  labels:
+    machine: "docker-s2a"
+- targets:
+    - "10.24.20.76:9100"
+  labels:
+    machine: "docker-s2b"
+- targets:
+    - "10.24.20.72:9100"
+  labels:
+    machine: "docker-s3"
+- targets:
+    - "10.24.20.77:9100"
+  labels:
+    machine: "docker-s3a"
+- targets:
+    - "10.24.20.78:9100"
+  labels:
+    machine: "docker-s3b"
+- targets:
+    - "10.24.20.30:9100"
+  labels:
+    machine: "twenty-crm-1"
+- targets:
+    - "10.24.20.31:9100"
+  labels:
+    machine: "twenty-crm-2"
+- targets:
+    - "10.24.20.32:9100"
+  labels:
+    machine: "twenty-crm-3"
+- targets:
+    - "10.24.20.222:9100"
+  labels:
+    machine: "vm-monitor"
+- targets:
+    - "10.24.20.120:9100"
+  labels:
+    machine: "wp-site-1"
+- targets:
+    - "10.24.20.121:9100"
+  labels:
+    machine: "wp-site-2"
+- targets:
+    - "10.24.20.122:9100"
+  labels:
+    machine: "wp-site-3"
+- targets:
+    - "10.24.20.123:9100"
+  labels:
+    machine: "wp-site-4"
+- targets:
+    - "10.24.20.124:9100"
+  labels:
+    machine: "wp-site-5"

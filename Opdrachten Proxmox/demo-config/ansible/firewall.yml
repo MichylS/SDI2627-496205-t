@@ -1,0 +1,73 @@
+---
+# Zet de Proxmox-firewall aan voor WordPress en Twenty CRM.
+# Vervangt firewall.yaml: de module proxmox_firewall bestaat niet in de geinstalleerde collection.
+# De andere VM's en de nodes zelf blijven onaangeraakt.
+
+- name: Configureer de Proxmox-firewall
+  hosts: proxmox[0]
+  gather_facts: false
+
+  vars:
+    beheer_netwerk: 10.24.20.0/24
+    monitor_ip: 10.24.20.10
+    gebruikers_netwerk: 145.33.205.0/24  # Vanaf hier gebruik je Twenty in de browser
+    nodes: [S1, S2, S3]
+
+  tasks:
+    # Ceph en corosync lopen over hetzelfde netwerk. Zonder dit bestand kan de
+    # datacenter-firewall dat verkeer blokkeren en daarmee alle VM's raken.
+    - name: Houd de firewall op de nodes zelf uit
+      ansible.builtin.shell:
+        cmd: "test -e /etc/pve/nodes/{{ item }}/host.fw || printf '[OPTIONS]\\nenable: 0\\n' | tee /etc/pve/nodes/{{ item }}/host.fw"
+      loop: "{{ nodes }}"
+      changed_when: true
+
+    - name: Schrijf de firewallregels van de WordPress-containers
+      ansible.builtin.command:
+        cmd: "tee /etc/pve/firewall/{{ hostvars[item].proxmox_vmid }}.fw"
+        stdin: |
+          [OPTIONS]
+          enable: 1
+          policy_in: DROP
+          policy_out: ACCEPT
+
+          [RULES]
+          IN ACCEPT -p tcp -dport 80
+          IN ACCEPT -p tcp -dport 22 -source {{ beheer_netwerk }}
+          IN ACCEPT -p tcp -dport 9100 -source {{ monitor_ip }}
+      loop: "{{ groups['wordpress_containers'] | unique }}"
+      changed_when: true
+
+    # Voegt alleen de regel toe, zodat handmatige regels in deze bestanden blijven staan
+    - name: Maak of vul de firewall van de CRM-VM's aan
+      ansible.builtin.shell:
+        cmd: |
+          fw=/etc/pve/firewall/{{ item }}.fw
+          if [ ! -e "$fw" ]; then
+            printf '[OPTIONS]\nenable: 1\npolicy_in: DROP\npolicy_out: ACCEPT\n\n[RULES]\nIN ACCEPT -p tcp -dport 22 -source {{ beheer_netwerk }}\nIN ACCEPT -p tcp -dport 3000 -source {{ beheer_netwerk }}\n' | tee "$fw"
+          fi
+          if ! grep -q 'dport 9100' "$fw"; then
+            inhoud=$(cat "$fw")
+            printf '%s\nIN ACCEPT -p tcp -dport 9100 -source {{ monitor_ip }}\n' "$inhoud" | tee "$fw"
+          fi
+          if ! grep -q '{{ gebruikers_netwerk }}' "$fw"; then
+            inhoud=$(cat "$fw")
+            printf '%s\nIN ACCEPT -p tcp -dport 3000 -source {{ gebruikers_netwerk }}\n' "$inhoud" | tee "$fw"
+          fi
+      loop: [130, 131, 132]
+      changed_when: true
+
+    - name: Zet de firewall op datacenterniveau aan
+      ansible.builtin.command:
+        cmd: pvesh set /cluster/firewall/options --enable 1
+      changed_when: true
+
+    # Stopt het playbook meteen als het cluster hier last van heeft
+    - name: Controleer dat Ceph gezond blijft
+      ansible.builtin.command:
+        cmd: ceph health
+      register: ceph_health
+      until: "'HEALTH_OK' in ceph_health.stdout or 'HEALTH_WARN' in ceph_health.stdout"
+      retries: 6
+      delay: 10
+      changed_when: false

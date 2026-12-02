@@ -1,0 +1,143 @@
+---
+# Maakt Twenty werkend op de VM's. Heeft geen vault nodig en is veilig om opnieuw te draaien.
+
+- name: Maak Twenty CRM werkend
+  hosts: twenty_crm
+  gather_facts: false
+  become: true
+
+  tasks:
+    # De opdracht schrijft 2 GB RAM voor en Twenty heeft dat al nodig. Swap vangt de
+    # pieken op, bijvoorbeeld bij het aanmaken van een workspace, zonder OOM-kills.
+    - name: Maak een swapbestand van 2 GB
+      ansible.builtin.command:
+        cmd: fallocate -l 2G /swapfile
+        creates: /swapfile
+
+    - name: Beperk de rechten van het swapbestand
+      ansible.builtin.file:
+        path: /swapfile
+        owner: root
+        group: root
+        mode: "0600"
+
+    - name: Zet swap aan
+      ansible.builtin.shell:
+        cmd: "swapon --show=NAME | grep -q /swapfile || { mkswap /swapfile && swapon /swapfile; }"
+      changed_when: false
+
+    - name: Zet swap aan bij elke boot
+      ansible.builtin.lineinfile:
+        path: /etc/fstab
+        line: "/swapfile none swap sw 0 0"
+
+    # Lage waarde: swap alleen gebruiken als het RAM echt op is
+    - name: Gebruik swap alleen als het nodig is
+      ansible.posix.sysctl:
+        name: vm.swappiness
+        value: "10"
+        state: present
+
+    # De agent is nodig voor nette shutdowns en consistente snapshots
+    - name: Installeer de QEMU guest agent
+      ansible.builtin.apt:
+        name: qemu-guest-agent
+        state: present
+        update_cache: true
+        lock_timeout: 300
+
+    - name: Start de QEMU guest agent
+      ansible.builtin.service:
+        name: qemu-guest-agent
+        state: started
+
+    # creates voorkomt dat een bestaande ENCRYPTION_KEY wordt overschreven
+    - name: Maak de .env van Twenty
+      ansible.builtin.shell:
+        cmd: >-
+          printf 'TAG=latest\nSERVER_URL=http://{{ ansible_host }}:3000\nSTORAGE_TYPE=local\nENCRYPTION_KEY=%s\n'
+          "$(openssl rand -base64 32)" > .env
+        chdir: /opt/twenty
+        creates: /opt/twenty/.env
+      no_log: true
+
+    - name: Maak de .env alleen leesbaar voor root
+      ansible.builtin.file:
+        path: /opt/twenty/.env
+        owner: root
+        group: root
+        mode: "0600"
+
+    # De worker wacht op een gezonde server, maar de eerste start duurt langer dan
+    # de healthcheck van compose toestaat. Daarom eerst alleen de server starten.
+    - name: Start de Twenty-server met de nieuwe configuratie
+      ansible.builtin.command:
+        cmd: docker compose up -d server
+        chdir: /opt/twenty
+      changed_when: false
+
+    # De eerste start duurt lang, omdat de database dan wordt ingericht
+    - name: Wacht tot Twenty gezond is
+      ansible.builtin.uri:
+        url: "http://{{ ansible_host }}:3000/healthz"
+        status_code: 200
+      register: twenty_health
+      until: twenty_health.status == 200
+      retries: 40
+      delay: 15
+      delegate_to: localhost
+      become: false
+
+    # /healthz is ook 200 als de database niet is ingericht, deze aanroep niet
+    - name: Controleer of Twenty echt werkt
+      ansible.builtin.command:
+        cmd: curl -s -o /dev/null -w '%{http_code}' http://localhost:3000/client-config
+      register: client_config
+      changed_when: false
+      failed_when: false
+
+    - name: Tel de tabellen in het schema core
+      ansible.builtin.command:
+        cmd: >-
+          docker exec twenty-db-1 psql -U postgres -d default -At
+          -c "select count(*) from information_schema.tables where table_schema='core'"
+      register: core_tabellen
+      changed_when: false
+
+    # Crasht de eerste start, dan blijft een leeg schema core achter en slaat Twenty de
+    # inrichting voortaan over. Alleen bij 0 tabellen is verwijderen zonder dataverlies.
+    - name: Herstel een half ingerichte database
+      when:
+        - client_config.stdout != "200"
+        - core_tabellen.stdout == "0"
+      block:
+        - name: Stop de Twenty-server en worker
+          ansible.builtin.command:
+            cmd: docker compose stop server worker
+            chdir: /opt/twenty
+
+        - name: Verwijder het lege schema core
+          ansible.builtin.command:
+            cmd: docker exec twenty-db-1 psql -U postgres -d default -c "DROP SCHEMA core"
+
+        - name: Start de server, die nu de database inricht
+          ansible.builtin.command:
+            cmd: docker compose up -d server
+            chdir: /opt/twenty
+
+        - name: Wacht tot de database is ingericht
+          ansible.builtin.uri:
+            url: "http://{{ ansible_host }}:3000/client-config"
+            status_code: 200
+          register: twenty_config
+          until: twenty_config.status == 200
+          retries: 60
+          delay: 15
+          delegate_to: localhost
+          become: false
+
+    - name: Start de overige Twenty-containers
+      ansible.builtin.command:
+        cmd: docker compose up -d
+        chdir: /opt/twenty
+      changed_when: false

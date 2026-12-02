@@ -1,0 +1,169 @@
+---
+# Rolt 3 Twenty CRM-VM's uit. Veilig om opnieuw te draaien: bestaande VM's blijven staan.
+#
+# VMID 130 -> 10.24.20.30
+# VMID 131 -> 10.24.20.31
+# VMID 132 -> 10.24.20.32
+#
+# Vereist op de Ansible-server: /root/.ssh/Ansible_VM.pub
+
+# Deze onderdelen moeten op elke node staan, anders werkt een failover niet
+- name: Bereid alle nodes voor op de Twenty CRM-VM's
+  hosts: proxmox
+  gather_facts: false
+
+  vars_files:
+    - twenty-vars.yml
+
+  tasks:
+    # Zonder 'snippets' in de content-lijst hoort local geen snippets te bevatten
+    - name: Sta snippets toe op de storage local
+      ansible.builtin.command:
+        cmd: pvesm set local --content backup,import,vztmpl,iso,snippets
+      run_once: true
+      changed_when: true
+
+    - name: Maak cloud-init snippet directory
+      ansible.builtin.file:
+        path: /var/lib/vz/snippets
+        state: directory
+        owner: root
+        group: root
+        mode: "0755"
+
+    # Op elke node, want local is niet gedeeld en de VM moet overal kunnen starten
+    - name: Maak cloud-init configuratie per VM
+      ansible.builtin.template:
+        src: twenty-cloud-init.yaml.j2
+        dest: "/var/lib/vz/snippets/twenty-{{ item.vmid }}-user.yaml"
+        owner: root
+        group: root
+        mode: "0600"
+      loop: "{{ twenty_vms }}"
+      loop_control:
+        label: "{{ item.name }}"
+
+    - name: Plaats het snapshotscript
+      ansible.builtin.copy:
+        src: twenty-snapshot.sh
+        dest: /usr/local/sbin/twenty-snapshot.sh
+        owner: root
+        group: root
+        mode: "0755"
+
+    # PATH is nodig omdat cron qm anders niet vindt (qm staat in /usr/sbin)
+    - name: Maak dagelijkse snapshot-taak op elke node
+      ansible.builtin.copy:
+        dest: /etc/cron.d/twenty-vm-snapshots
+        owner: root
+        group: root
+        mode: "0644"
+        content: |
+          PATH=/usr/sbin:/usr/bin:/sbin:/bin
+          30 2 * * * root /usr/local/sbin/twenty-snapshot.sh
+
+# VM's maak je maar op één node, anders maken 3 nodes tegelijk dezelfde VM
+- name: Maak Twenty CRM VM's op Proxmox
+  hosts: proxmox[0]
+  gather_facts: false
+
+  vars_files:
+    - twenty-vars.yml
+
+  tasks:
+    - name: Controleer of de admin public key bestaat
+      ansible.builtin.stat:
+        path: /root/.ssh/Ansible_VM.pub
+      register: admin_key
+      delegate_to: localhost
+
+    - name: Stop als de admin public key ontbreekt
+      ansible.builtin.fail:
+        msg: "Plaats de public key op /root/.ssh/Ansible_VM.pub op de Ansible-server."
+      when: not admin_key.stat.exists
+
+    # Kijkt in het hele cluster, want na een failover staat een VM op een andere node
+    - name: Haal alle bestaande VM-ID's in het cluster op
+      ansible.builtin.command:
+        cmd: pvesh get /cluster/resources --type vm --output-format json
+      register: cluster_vms
+      changed_when: false
+
+    # Alle taken hieronder gelden alleen voor VM's die nog niet bestaan
+    - name: Bepaal welke VM's nieuw zijn
+      ansible.builtin.set_fact:
+        nieuwe_vms: "{{ twenty_vms | rejectattr('vmid', 'in', cluster_vms.stdout | from_json | map(attribute='vmid') | list) | list }}"
+
+    - name: Download Debian cloud image
+      ansible.builtin.get_url:
+        url: "{{ twenty_image_url }}"
+        dest: "{{ twenty_image_path }}"
+        mode: "0644"
+        force: false
+
+    - name: Maak ontbrekende VM's aan
+      ansible.builtin.command:
+        cmd: >-
+          qm create {{ item.vmid }}
+          --name {{ item.name }}
+          --memory 2048
+          --cores 2
+          --scsihw virtio-scsi-pci
+          --net0 virtio,bridge=vmbr0,firewall=1
+          --agent enabled=1
+      loop: "{{ nieuwe_vms }}"
+      loop_control:
+        label: "{{ item.name }}"
+
+    - name: Importeer de Debian disk in Vmpool
+      ansible.builtin.command:
+        cmd: "qm importdisk {{ item.vmid }} {{ twenty_image_path }} Vmpool --format raw"
+      loop: "{{ nieuwe_vms }}"
+      loop_control:
+        label: "{{ item.name }}"
+
+    - name: Configureer disks, cloud-init en netwerk
+      ansible.builtin.command:
+        cmd: >-
+          qm set {{ item.vmid }}
+          --scsi0 Vmpool:vm-{{ item.vmid }}-disk-0
+          --boot order=scsi0
+          --ide2 Vmpool:cloudinit
+          --cicustom user=local:snippets/twenty-{{ item.vmid }}-user.yaml
+          --ipconfig0 ip={{ item.ip }}/24,gw=10.24.20.1
+          --serial0 socket
+          --vga serial0
+      loop: "{{ nieuwe_vms }}"
+      loop_control:
+        label: "{{ item.name }}"
+
+    - name: Vergroot de VM-disk naar 50 GB
+      ansible.builtin.command:
+        cmd: "qm resize {{ item.vmid }} scsi0 50G"
+      loop: "{{ nieuwe_vms }}"
+      loop_control:
+        label: "{{ item.name }}"
+
+    - name: Start de nieuwe VM's
+      ansible.builtin.command:
+        cmd: "qm start {{ item.vmid }}"
+      loop: "{{ nieuwe_vms }}"
+      loop_control:
+        label: "{{ item.name }}"
+
+    - name: Wacht op SSH van de VM's
+      ansible.builtin.wait_for:
+        host: "{{ item.ip }}"
+        port: 22
+        state: started
+        timeout: 300
+      loop: "{{ twenty_vms }}"
+      loop_control:
+        label: "{{ item.name }}"
+      delegate_to: localhost
+
+# Bestaande en nieuwe VM's afmaken, monitoren, beveiligen en hoog beschikbaar maken
+- import_playbook: twenty-afronden.yml
+- import_playbook: monitoring-agents.yml
+- import_playbook: firewall.yml
+- import_playbook: ha-crm.yml
